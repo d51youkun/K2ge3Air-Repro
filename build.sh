@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+# Build K2ge3Air.dylib for arm64 (requires Xcode clang + iPhoneOS SDK)
+SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+clang -target arm64-apple-ios15.0 -isysroot "$SDK" -dynamiclib \
+  -framework Foundation -framework UIKit \
+  -install_name "@executable_path/Frameworks/K2ge3Air.dylib" \
+  -o K2ge3Air.dylib Sources/K2ge3Air.m
+file K2ge3Air.dylib
+ls -lh K2ge3Air.dylib
