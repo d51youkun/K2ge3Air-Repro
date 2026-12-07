@@ -1,0 +1,61 @@
+name: Build and Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Decrypted LINE 26.19.0 IPA download URL (leave empty to only build the dylib)"
+        required: false
+        default: ""
+      make_release:
+        description: "Create GitHub Release v1.0.0 with the injected IPA"
+        required: false
+        default: "true"
+jobs:
+  build:
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dylib
+        run: |
+          chmod +x build.sh
+          ./build.sh
+          ls -lh K2ge3Air.dylib
+      - name: Download base IPA
+        if: ${{ inputs.ipa_url != '' }}
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          curl -fL -o base.ipa "$IPA_URL"
+          ls -lh base.ipa
+      - name: Inject and verify
+        if: ${{ inputs.ipa_url != '' }}
+        run: |
+          rm -rf work && mkdir -p work
+          cd work && unzip -q ../base.ipa && cd ..
+          cp K2ge3Air.dylib work/Payload/LINE.app/Frameworks/K2ge3Air.dylib
+          python3 tools/inject.py work/Payload/LINE.app/LINE work/Payload/LINE.app/LINE.injected "@executable_path/Frameworks/K2ge3Air.dylib"
+          mv work/Payload/LINE.app/LINE.injected work/Payload/LINE.app/LINE
+          chmod +x work/Payload/LINE.app/LINE
+          rm -rf work/Payload/LINE.app/_CodeSignature
+          cd work && zip -qr ../LINE-26.19.0-K2ge3Air-1.0.0-unsigned.ipa Payload iTunesArtwork 2>/dev/null || zip -qr ../LINE-26.19.0-K2ge3Air-1.0.0-unsigned.ipa Payload
+          cd ..
+          ls -lh LINE-26.19.0-K2ge3Air-1.0.0-unsigned.ipa
+          python3 tools/verify_ipa.py LINE-26.19.0-K2ge3Air-1.0.0-unsigned.ipa
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: K2ge3Air-dylib
+          path: K2ge3Air.dylib
+      - name: Create Release
+        if: ${{ inputs.ipa_url != '' && inputs.make_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.0.0 LINE-26.19.0-K2ge3Air-1.0.0-unsigned.ipa K2ge3Air.dylib \
+            --title "K2ge3Air-Repro v1.0.0" \
+            --notes "K2ge3Air再現版 v1.0.0: Tweak dylib注入済み LINE 26.19.0 (未署名IPA, KSign等で署名して使用)。LYPプレミアムのクライアント側会員判定フックを含む。サーバー側検証が絡む機能は動作を保証しません。実機未確認。詳細はREADMEとdocs/ANALYSIS.mdを参照。" \
+          || gh release upload v1.0.0 LINE-26.19.0-K2ge3Air-1.0.0-unsigned.ipa K2ge3Air.dylib --clobber
