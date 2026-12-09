@@ -16,10 +16,11 @@ accessoryView/accessoryType/selectionStyle を全てクリア。設定側も全�
 全プロパティを明示設定。テーブルにクラス登録＋自動行高 (estimated 56) を
 導入し、背景色を不透明に固定。設定シートの二重表示ガードも強化した。
 
-### (3) フォルダが作れない/見えない — 原因と修正
-dylib は Documents 直下へログを書いていたが、ホスト (LINE) の Info.plist に
-ファイル共有が無く、「ファイル」App から Documents 自体が見えなかった
-(フォルダの有無以前に回収経路が無かった)。
+### (3) フォルダが作れない/見えない — 確定原因と修正
+確定原因 (ぷにぷに側でも同症状を実測し解決済み): 注入工程が Info.plist を
+一切編集しておらず `UIFileSharingEnabled` が無いため、「ファイル」App に
+アプリのフォルダ自体が表示されなかった。dylib 側のフォルダ生成の有無以前に
+回収経路が存在しなかった、が真因。
 修正: (a) コンストラクタ冒頭 (フックより前) で `Documents/LINEMod/` を作成し
 起動ログ `k2ge3air.log` と README.txt を即時作成。状態ファイル等も
 `LINEMod/state/` に集約。(b) 注入工程で Info.plist に
