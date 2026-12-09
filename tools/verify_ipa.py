@@ -7,6 +7,12 @@ apps = [n for n in names if n.startswith("Payload/") and n.count("/") == 2 and n
 assert apps, "no Payload/*.app/Info.plist"
 info = plistlib.loads(z.read(apps[0]))
 print("BundleID:", info.get("CFBundleIdentifier"), "Version:", info.get("CFBundleShortVersionString"))
+print("MinimumOSVersion:", info.get("MinimumOSVersion"), "UIDeviceFamily:", info.get("UIDeviceFamily"))
+# v1.1.1: file sharing must be ON so Documents/LINEMod is visible in Files
+for key in ("UIFileSharingEnabled", "LSSupportsOpeningDocumentsInPlace"):
+    val = info.get(key)
+    print(f"{key}:", val)
+    assert val is True, f"{key} is not true in Info.plist (run tools/patch_plist.py during inject)"
 exe = apps[0].rsplit("/", 1)[0] + "/" + info["CFBundleExecutable"]
 assert "Payload/LINE.app/Frameworks/K2ge3Air.dylib" in names, "dylib missing from IPA"
 data = z.read(exe)
