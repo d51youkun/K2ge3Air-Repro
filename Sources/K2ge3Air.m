@@ -103,14 +103,14 @@ static void K2StateSave(NSDictionary *d){ [d writeToFile:K2StatePath() atomicall
 @end
 @implementation K2Readers
 + (NSString*)path{ return [K2DataDir() stringByAppendingPathComponent:@"readers.plist"]; }
-+ (NSMutableDictionary*)load{
++ (NSMutableDictionary*)loadStore{
     NSDictionary *d=[NSDictionary dictionaryWithContentsOfFile:[self path]];
     return d? [d mutableCopy] : [NSMutableDictionary dictionary];
 }
 + (void)recordChat:(NSString*)chat message:(NSString*)msg mid:(NSString*)mid{
     if(!chat || !msg || !K2IsMID(mid)) return;
     @synchronized(self){
-        NSMutableDictionary *all=[self load];
+        NSMutableDictionary *all=[self loadStore];
         NSMutableDictionary *byMsg=[all[chat] mutableCopy] ?: [NSMutableDictionary dictionary];
         NSMutableArray *list=[byMsg[msg] mutableCopy] ?: [NSMutableArray array];
         for(NSDictionary *e in list){ if([e[@"mid"] isEqualToString:mid]) return; }
@@ -120,7 +120,7 @@ static void K2StateSave(NSDictionary *d){ [d writeToFile:K2StatePath() atomicall
         K2Hit(@"readers.record"); K2Log(@"readers record chat=%@ msg=%@ mid=%@", chat, msg, mid);
     }
 }
-+ (NSDictionary*)all{ @synchronized(self){ return [self load]; } }
++ (NSDictionary*)all{ @synchronized(self){ return [self loadStore]; } }
 + (void)clear{ @synchronized(self){ [[NSFileManager defaultManager] removeItemAtPath:[self path] error:nil]; } }
 @end
 
