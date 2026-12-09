@@ -69,3 +69,38 @@ ObjC プロパティ属性 (`TB,N,Gis...`) と文字列として以下を実在�
 ## 正直な注意
 - LYP のサーバー検証が絡む機能 (スタンプ/着せかえDL、バックアップ、アルバムアップロード等) は「クライアント側は全て解放済み。サーバーが拒否する場合は実機ログで判明する」もので、動くと断言しない。
 - 全機能とも実機 (iPad Pro M5) 未確認。
+
+---
+
+# v1.1.0 追記 (RUIN 0.5.16 の方式解析を反映)
+
+詳細は [docs/RUIN.md](RUIN.md)。要点:
+- RUIN 0.5.16 (LINE非公式mod) の静的解析から、フック対象のクラス名・
+  セレクタ名・設定キー・URL生成方式を機能別に特定し、26.19.0 バイナリの
+  strings 全量と照合した結果、主要な対象は**全て 26.19.0 に実在**した。
+- RUIN 自身の検証済みビルド一覧に 26.x 世代 (〜2026.1103.1841) が含まれ、
+  対象世代が一致することも確認した。ただし ObjC から実行時に叩けるかは
+  別問題のため、v1.1.0 でも実行時検証+ログ方式を維持する。
+- 注入Tweakの作法として追加: 機能ON時のみ遅延インストール、
+  フック適用結果とヒット数のログ記録、繰り返し不安定起動時の
+  セーフモード (フック全OFFで起動、起動が12秒安定したら自動解除カウント)。
+
+## v1.1.0 テストマトリクス (変更分のみ)
+
+| 項目 | v1.0.0 | v1.1.0 | 根拠・備考 |
+|---|---|---|---|
+| 既読を隠す | B | B (強化) | RUINの中核セレクタ `readUpToMessage:inRoom:completion:` (両バイナリで実在) を型検証付きで直接遮断する経路を追加 |
+| 既読ユーザー表示 | C | B | RUIN方式の記録基盤 (type55: param2=reader MID, param3=messageID) を FetchOperation 系メソッドのラップ+KVC抽出で実装。記録ストアと表示UI (設定内) を実装。Swift内部で完結する経路は観測できない場合がある |
+| 送信取消の無効化 | B | B (強化) | destroy オペレーション (type 64/65) を観測ラップで検出してスキップする経路を追加。従来のパターン遮断も併用 |
+| 着せ替え管理 | C | B | RUIN方式の theme.zip URL生成 (shop.line-scdn.net) でダウンロードまで実装。マイテーマ登録は CoreData (OwnedThemeProduct) への書き込みが必要でABI未検証のため未実施。ランダム適用は RUIN 自身も未実施 (DynamicThemeApplier のABI未検証) |
+| ホームおすすめ欄削除 | C | B | RUINが参照する実在クラス (ContentRecommendationView, RecommendAddFriendPanelView 等) を非表示化 |
+| 音声入力ボタン削除 | C | B | ChatInputBar 内の Voice 系コントロールを限定して非表示化 (誤爆回避のためクラス/識別子+親階層で判定) |
+| 操作確認 (送信) | C | B | RUIN方式: ChatInputBar の `sendButton` ivar で送信ボタンを特定し、UIControl の送信アクションで確認ダイアログを挟む。人数しきい値 (RUINConfirmSendMinimumGroupMemberCount 相当) も実装 |
+| 操作確認 (通話/カメラ/切断) | C | C のまま | RUIN は開始ボタンの sender 意味論を検証できた導線のみフックし、NCXGroupCall の close: は未検証として避けている。ObjC から対象ボタンを安全に特定できず見送り |
+| スタンプgifコピー | C | B | RUIN方式: メニュー (CalloutMenu系) にボタンを追加し、表示中セルの ChatAnimationStickerMessageViewModel.sourceFileURLs から元ファイルを取得、ImageIOでGIF再エンコードして `com.compuserve.gif` でコピー |
+| midコピー | C | B | RUIN方式: 表示中 ChatViewController の chat.mid を KVC で取得してコピー |
+| mid検索 | C | B | RUIN方式: `line://nv/profilePopup/mid=<mid>` (26.19.0に導線実在) を開く。入力検証 (u+32桁hex) つき |
+| 年齢確認スキップ | (新規) | B | RUIN対象 `ageVerificationIsNecessary` (NLAgeVerificationManager、26.19.0に実在) をNO化。デフォルトOFF |
+| カスタムフォント | (新規) | B | RUIN方式: OTF/TTFをCoreText登録し UIFont ファクトリを差し替え。デフォルトOFF、ファイル選択UIつき |
+| サイレントメッセージ | B (LYP内) | B (強化) | RUIN確認: LabsSilentMessageEnabledKey + chat.silentmessage のネイティブ導線を使う方式のため、ラボフラグ設定を明示 |
+| セーフモード/ヒット数ログ | (新規) | A | LINE内部に依存しない自前実装 |
