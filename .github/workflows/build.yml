@@ -37,27 +37,28 @@ jobs:
           rm -rf work && mkdir -p work
           cd work && unzip -q ../base.ipa && cd ..
           cp K2ge3Air.dylib work/Payload/LINE.app/Frameworks/K2ge3Air.dylib
+          python3 tools/patch_plist.py work/Payload/LINE.app/Info.plist
           python3 tools/inject.py work/Payload/LINE.app/LINE work/Payload/LINE.app/LINE.injected "@executable_path/Frameworks/K2ge3Air.dylib"
           mv work/Payload/LINE.app/LINE.injected work/Payload/LINE.app/LINE
           chmod +x work/Payload/LINE.app/LINE
           rm -rf work/Payload/LINE.app/_CodeSignature
-          cd work && zip -qr ../LINE-26.19.0-K2ge3Air-1.1.0-unsigned.ipa Payload iTunesArtwork 2>/dev/null || zip -qr ../LINE-26.19.0-K2ge3Air-1.1.0-unsigned.ipa Payload
+          cd work && zip -qr ../LINE-26.19.0-K2ge3Air-1.1.1-unsigned.ipa Payload iTunesArtwork 2>/dev/null || zip -qr ../LINE-26.19.0-K2ge3Air-1.1.1-unsigned.ipa Payload
           cd ..
-          ls -lh LINE-26.19.0-K2ge3Air-1.1.0-unsigned.ipa
-          python3 tools/verify_ipa.py LINE-26.19.0-K2ge3Air-1.1.0-unsigned.ipa
+          ls -lh LINE-26.19.0-K2ge3Air-1.1.1-unsigned.ipa
+          python3 tools/verify_ipa.py LINE-26.19.0-K2ge3Air-1.1.1-unsigned.ipa
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: K2ge3Air-1.1.0-package
+          name: K2ge3Air-1.1.1-package
           path: |
             K2ge3Air.dylib
-            LINE-26.19.0-K2ge3Air-1.1.0-unsigned.ipa
+            LINE-26.19.0-K2ge3Air-1.1.1-unsigned.ipa
       - name: Create Release
         if: ${{ inputs.ipa_url != '' && inputs.make_release == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v1.1.0 LINE-26.19.0-K2ge3Air-1.1.0-unsigned.ipa K2ge3Air.dylib \
-            --title "K2ge3Air-Repro v1.1.0" \
-            --notes "K2ge3Air-Repro v1.1.0 (research build). See README and docs." \
-          || gh release upload v1.1.0 LINE-26.19.0-K2ge3Air-1.1.0-unsigned.ipa K2ge3Air.dylib --clobber
+          gh release create v1.1.1 LINE-26.19.0-K2ge3Air-1.1.1-unsigned.ipa K2ge3Air.dylib \
+            --title "K2ge3Air-Repro v1.1.1" \
+            --notes "K2ge3Air-Repro v1.1.1 (research build). See README and docs." \
+          || gh release upload v1.1.1 LINE-26.19.0-K2ge3Air-1.1.1-unsigned.ipa K2ge3Air.dylib --clobber
