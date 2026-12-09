@@ -1,4 +1,13 @@
-// K2ge3Air-Repro v1.1.0 — clean-room reimplementation (no original code).
+// K2ge3Air-Repro v1.1.1 — clean-room reimplementation (no original code).
+// v1.1.1 (device-report fixes): settings table rewritten with a dedicated
+// cell subclass + prepareForReuse (v1.1.0 ghost/double-drawn rows on scroll);
+// log folder Documents/LINEMod/ is created at the very start of the
+// constructor and the launch log file is written immediately (paired with
+// UIFileSharingEnabled patched into the host Info.plist at inject time so
+// the Files app can actually see it); launch-guard safe mode hardened
+// (marker cleared only after 15 s AND main UI reached, threshold 2 unstable
+// launches) and all hook installs deferred until after the main UI is up,
+// each individually guarded and reach-logged.
 // v1.1.0: hook points re-derived from a static analysis of the RUIN 0.5.16
 // tweak's *approach* (see docs/RUIN.md); every target was cross-checked
 // against the LINE 26.19.0 binary. No RUIN code or binary is reused.
@@ -15,7 +24,7 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define K2_VERSION @"1.1.0"
+#define K2_VERSION @"1.1.1"
 
 // ================= prefs / log / hits =================
 static BOOL K2B(NSString *key, BOOL def){
@@ -29,13 +38,38 @@ static NSInteger K2I(NSString *key, NSInteger def){
     if([[NSUserDefaults standardUserDefaults] objectForKey:k]==nil) return def;
     return [[NSUserDefaults standardUserDefaults] integerForKey:k];
 }
+// v1.1.1: the log lives in its own folder, Documents/LINEMod/, which is
+// created before anything else runs (see K2BootstrapFiles in the ctor).
+static NSString *K2LogDir(void){
+    static NSString *dir; static dispatch_once_t o;
+    dispatch_once(&o,^{
+        NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        dir=[docs stringByAppendingPathComponent:@"LINEMod"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    });
+    return dir;
+}
+static NSString *K2LogPath(void){ return [K2LogDir() stringByAppendingPathComponent:@"k2ge3air.log"]; }
+// Called as the very first step of the constructor: makes sure the folder
+// and the log file exist on disk from the moment the dylib is loaded, even
+// if every later stage fails. Also drops a small README so the folder is
+// self-explanatory when browsed from the Files app.
+static void K2BootstrapFiles(void){
+    @try{
+        NSString *path=K2LogPath();
+        NSFileManager *fm=[NSFileManager defaultManager];
+        if(![fm fileExistsAtPath:path]) [@"LINE Mod log\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSString *readme=[K2LogDir() stringByAppendingPathComponent:@"README.txt"];
+        if(![fm fileExistsAtPath:readme])
+            [@"LINE Mod (K2ge3Air-Repro) のログフォルダです。\nk2ge3air.log を開発側へ送ると、効いていない機能の特定に役立ちます。\nstate/ にはセーフモード判定用の状態ファイルが入ります。\n" writeToFile:readme atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }@catch(__unused id e){}
+}
 static void K2Log(NSString *fmt, ...){
     va_list ap; va_start(ap, fmt);
     NSString *msg=[[NSString alloc] initWithFormat:fmt arguments:ap]; va_end(ap);
     NSLog(@"[K2ge3Air] %@", msg);
     @try{
-        NSString *dir=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        NSString *path=[dir stringByAppendingPathComponent:@"k2ge3air.log"];
+        NSString *path=K2LogPath();
         NSString *line=[NSString stringWithFormat:@"%@ %@\n",[NSDate date],msg];
         NSFileHandle *fh=[NSFileHandle fileHandleForWritingAtPath:path];
         if(fh){[fh seekToEndOfFile];[fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];[fh closeFile];}
@@ -72,7 +106,9 @@ static BOOL K2SwizzleClass(Class cls, SEL a, SEL b){
     method_exchangeImplementations(m1,m2); return YES;
 }
 static NSString *K2DataDir(void){
-    NSString *dir=[[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject] stringByAppendingPathComponent:@"K2ge3Air"];
+    // v1.1.1: state/readers/themes/fonts now live under Documents/LINEMod/state
+    // so everything the tweak writes is in the one Files-visible folder.
+    NSString *dir=[K2LogDir() stringByAppendingPathComponent:@"state"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     return dir;
 }
@@ -305,6 +341,25 @@ static void K2StateSave(NSDictionary *d){ [d writeToFile:K2StatePath() atomicall
 @end
 
 // ================= Settings UI =================
+// v1.1.1: dedicated cell subclass. v1.1.0 configured dequeued cells inline
+// and never reset accessoryType, so a cell first used for a disclosure row
+// kept stale accessory state when reused for a switch row (and vice versa),
+// producing the doubled/offset "ghost" rows seen on device while scrolling.
+// Here every visual property is cleared in prepareForReuse AND fully set in
+// every configuration branch, so reuse cannot leak state between rows.
+@interface K2Cell : UITableViewCell
+@end
+@implementation K2Cell
+- (void)prepareForReuse{
+    [super prepareForReuse];
+    self.textLabel.text=nil;
+    self.detailTextLabel.text=nil;
+    self.accessoryView=nil;
+    self.accessoryType=UITableViewCellAccessoryNone;
+    self.selectionStyle=UITableViewCellSelectionStyleDefault;
+}
+@end
+
 @interface K2SettingsVC: UIViewController <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate>
 @property(nonatomic,strong) UITableView *table;
 @property(nonatomic,strong) NSArray<NSArray<NSDictionary*>*> *sections;
@@ -363,11 +418,15 @@ self.sections=@[
 ];
 self.table=[[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
 self.table.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
+self.table.backgroundColor=[UIColor systemBackgroundColor];
+self.table.rowHeight=UITableViewAutomaticDimension;
+self.table.estimatedRowHeight=56;
+[self.table registerClass:[K2Cell class] forCellReuseIdentifier:@"c"];
 self.table.dataSource=self; self.table.delegate=self;
 [self.view addSubview:self.table];
 UILabel *foot=[[UILabel alloc] initWithFrame:CGRectMake(16,8,UIScreen.mainScreen.bounds.size.width-32,190)];
 foot.numberOfLines=0; foot.font=[UIFont systemFontOfSize:12]; foot.textColor=[UIColor secondaryLabelColor];
-foot.text=[NSString stringWithFormat:@"K2ge3Air 再現版 v%@ / 無料・ライセンス不要%@\nLYP: クライアント側の会員判定を解放します。ダウンロード/バックアップ/アップロード等はサーバー側で検証される場合があり、その場合は動作しません (実機未確認)。\nフック ヒット数: %@\nログ: アプリの Documents/k2ge3air.log\n一部設定はアプリ再起動後に反映されます。", K2_VERSION, K2SafeMode?@"\n":@"", K2HitSummary()];
+foot.text=[NSString stringWithFormat:@"K2ge3Air 再現版 v%@ / 無料・ライセンス不要\n%@LYP: クライアント側の会員判定を解放します。ダウンロード/バックアップ/アップロード等はサーバー側で検証される場合があり、その場合は動作しません (実機未確認)。\nフック ヒット数: %@\nログ: ファイル App → LINE → LINEMod/k2ge3air.log\n一部設定はアプリ再起動後に反映されます。", K2_VERSION, K2SafeMode?@"【セーフモード中: 全フックOFFで起動しています】\n":@"", K2HitSummary()];
 UIView *fv=[[UIView alloc] initWithFrame:CGRectMake(0,0,UIScreen.mainScreen.bounds.size.width,210)];
 [fv addSubview:foot]; self.table.tableFooterView=fv;
 }
@@ -376,21 +435,24 @@ UIView *fv=[[UIView alloc] initWithFrame:CGRectMake(0,0,UIScreen.mainScreen.boun
 - (NSString*)tableView:(UITableView*)tv titleForHeaderInSection:(NSInteger)s{ return self.titles[(NSUInteger)s];}
 - (NSInteger)tableView:(UITableView*)tv numberOfRowsInSection:(NSInteger)s{ return (NSInteger)self.sections[(NSUInteger)s].count;}
 - (UITableViewCell*)tableView:(UITableView*)tv cellForRowAtIndexPath:(NSIndexPath*)ip{
-UITableViewCell *c=[tv dequeueReusableCellWithIdentifier:@"c"];
-if(!c) c=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"c"];
+K2Cell *c=[tv dequeueReusableCellWithIdentifier:@"c" forIndexPath:ip];
 NSDictionary *r=self.sections[(NSUInteger)ip.section][(NSUInteger)ip.row];
-c.textLabel.text=r[@"t"]; c.textLabel.numberOfLines=0; c.detailTextLabel.text=nil;
+// Full configuration in every branch (prepareForReuse already cleared all
+// of these; nothing is left at whatever a previous row set).
+c.textLabel.text=r[@"t"]; c.textLabel.numberOfLines=0;
+c.detailTextLabel.text=nil;
+c.accessoryView=nil; c.accessoryType=UITableViewCellAccessoryNone;
 if(r[@"k"]){
-c.selectionStyle=UITableViewCellSelectionStyleNone; c.accessoryView=nil;
+c.selectionStyle=UITableViewCellSelectionStyleNone;
 UISwitch *sw=[UISwitch new]; sw.tag=ip.section*100+ip.row; sw.on=K2B(r[@"k"],[r[@"d"] boolValue]);
 [sw addTarget:self action:@selector(k2_toggle:) forControlEvents:UIControlEventValueChanged];
 c.accessoryView=sw;
 } else if(r[@"intk"]){
-c.selectionStyle=UITableViewCellSelectionStyleDefault; c.accessoryView=nil;
+c.selectionStyle=UITableViewCellSelectionStyleDefault;
 c.detailTextLabel.text=[NSString stringWithFormat:@"現在: %ld人", (long)K2I(r[@"intk"],0)];
 c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
 } else {
-c.selectionStyle=UITableViewCellSelectionStyleDefault; c.accessoryView=nil;
+c.selectionStyle=UITableViewCellSelectionStyleDefault;
 c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
 }
 return c;
@@ -467,7 +529,11 @@ return top;
 dispatch_async(dispatch_get_main_queue(), ^{
 UIViewController *top=[self topVC];
 if(!top){ K2Log(@"no root VC"); return;}
-if([top isKindOfClass:[UINavigationController class]] && [[(UINavigationController*)top topViewController] isKindOfClass:[K2SettingsVC class]]) return;
+// Never stack a second settings sheet on top of an existing one.
+for(UIViewController *p=top; p; p=p.presentingViewController){
+if([p isKindOfClass:[K2SettingsVC class]]) return;
+if([p isKindOfClass:[UINavigationController class]] && [[(UINavigationController*)p viewControllers].firstObject isKindOfClass:[K2SettingsVC class]]) return;
+}
 UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:[K2SettingsVC new]];
 nav.modalPresentationStyle=UIModalPresentationPageSheet;
 [top presentViewController:nav animated:YES completion:nil];
@@ -1060,8 +1126,43 @@ static void K2DiscoveryLog(void){
 }
 
 // ================= init =================
+// v1.1.1 staging (crash isolation):
+//  stage 0 (constructor): create the log folder/file and decide safe mode.
+//     Nothing else runs inside the constructor — v1.1.0 installed global
+//     swizzles there, before UIKit/app state was ready.
+//  stage 1 (first DidBecomeActive = main UI reached): floating button +
+//     infrastructure swizzles (skipped entirely in safe mode).
+//  stage 2 (+2 s): per-feature hook installs, each individually @try-guarded
+//     and reach-logged, so the log shows exactly how far startup got.
+//  stage 3 (+15 s, and only if a root VC exists): clear the launch marker.
+//     If the process dies before stage 3, the marker survives; 2 unstable
+//     launches in a row put the next launch into safe mode (settings UI
+//     only, all hooks OFF), and a stable safe-mode launch resets the count.
+static void K2InstallInfra(void){
+    K2Log(@"stage1: installing infrastructure swizzles");
+    @try{ K2Swizzle([NSUserDefaults class], @selector(boolForKey:), @selector(k2_boolForKey:)); }@catch(__unused id e){ K2Log(@"stage1: boolForKey swizzle failed"); }
+    @try{ K2Swizzle([UIViewController class], @selector(viewDidAppear:), @selector(k2_viewDidAppear:)); }@catch(__unused id e){ K2Log(@"stage1: viewDidAppear swizzle failed"); }
+    @try{ K2Swizzle([UIView class], @selector(didMoveToWindow), @selector(k2_didMoveToWindow)); }@catch(__unused id e){ K2Log(@"stage1: didMoveToWindow swizzle failed"); }
+    @try{ K2Swizzle([UILabel class], @selector(setText:), @selector(k2_setText:)); }@catch(__unused id e){ K2Log(@"stage1: setText swizzle failed"); }
+    if(K2B(@"confirmSend", NO)){ @try{ K2Swizzle([UIControl class], @selector(sendAction:to:forEvent:), @selector(k2_sendAction:to:forEvent:)); }@catch(__unused id e){ K2Log(@"stage1: sendAction swizzle failed"); } }
+    K2Log(@"stage1: infrastructure swizzles done");
+}
+static void K2InstallFeatureHooks(void){
+    @try{ K2Log(@"stage2: installing hook: premium getters"); K2HookPremiumGetters(); }@catch(__unused id e){ K2Log(@"stage2: premium hook error"); }
+    @try{ K2Log(@"stage2: installing hook: readUpTo gate"); K2HookReadUpTo(); }@catch(__unused id e){ K2Log(@"stage2: readUpTo hook error"); }
+    @try{ K2Log(@"stage2: installing hook: read-hide pattern"); K2HookByPattern(@[@"markAsRead"], @[@"messaging",@"chat"], @"read-hide", @"hideReadReceipt"); }@catch(__unused id e){ K2Log(@"stage2: read hook error"); }
+    @try{ K2Log(@"stage2: installing hook: operation observer"); K2HookOperationObserver(); }@catch(__unused id e){ K2Log(@"stage2: op observer error"); }
+    @try{ K2Log(@"stage2: installing hook: unsend-block pattern"); K2HookByPattern(@[@"unsendMessage",@"destroyMessage"], @[@"messaging",@"operation",@"service"], @"unsend-block", @"blockUnsend"); }@catch(__unused id e){ K2Log(@"stage2: unsend hook error"); }
+    @try{ K2Log(@"stage2: installing hook: secondary device"); K2HookSecondary(); }@catch(__unused id e){ K2Log(@"stage2: secondary hook error"); }
+    @try{ K2Log(@"stage2: installing hook: age verification"); K2HookAge(); }@catch(__unused id e){ K2Log(@"stage2: age hook error"); }
+    @try{ K2Log(@"stage2: installing hook: custom font"); K2InstallFont(); }@catch(__unused id e){ K2Log(@"stage2: font install error"); }
+    @try{ K2Log(@"stage2: discovery log"); K2DiscoveryLog(); }@catch(__unused id e){ K2Log(@"stage2: discovery error"); }
+    K2Log(@"stage2: deferred hooks done; hits: %@", K2HitSummary());
+}
 __attribute__((constructor)) static void K2Init(void){
     @autoreleasepool{
+        // --- stage 0: files first, before any hook or swizzle ---
+        K2BootstrapFiles();
         // --- launch guard / safe mode ---
         NSMutableDictionary *st=K2State();
         BOOL prevInProgress=[st[@"inProgress"] boolValue];
@@ -1069,38 +1170,32 @@ __attribute__((constructor)) static void K2Init(void){
         if(prevInProgress) streak+=1;
         BOOL forceSafe=K2B(@"forceSafeNext", NO);
         if(forceSafe){ K2S(@"forceSafeNext", NO); [[NSUserDefaults standardUserDefaults] synchronize]; }
-        K2SafeMode=(streak>=3) || forceSafe;
+        K2SafeMode=(streak>=2) || forceSafe;
         st[@"inProgress"]=@YES; st[@"streak"]=@(streak); K2StateSave(st);
-        K2Log(@"K2ge3Air-Repro v%@ init (LINE %@) safeMode=%d streak=%ld", K2_VERSION, [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"], K2SafeMode, (long)streak);
+        K2Log(@"==== LINE Mod (K2ge3Air-Repro) v%@ launch (LINE %@) safeMode=%d unstableStreak=%ld ====", K2_VERSION, [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"], K2SafeMode, (long)streak);
+        if(K2SafeMode) K2Log(@"SAFE MODE: all hooks will be skipped this launch (settings UI only). A stable launch resets this.");
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note){
             [[K2Helper shared] installButton];
             static dispatch_once_t once;
             dispatch_once(&once, ^{
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(12*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    NSMutableDictionary *s2=K2State(); s2[@"inProgress"]=@NO; s2[@"streak"]=@0; K2StateSave(s2);
-                    K2Log(@"launch marked stable; hits so far: %@", K2HitSummary());
+                K2Log(@"stage1: main UI reached (DidBecomeActive)");
+                if(!K2SafeMode){
+                    K2InstallInfra();
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ K2InstallFeatureHooks(); });
+                } else {
+                    K2Log(@"stage1: safe mode — infra and feature hooks skipped");
+                }
+                // --- stage 3: stability marker ---
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(15*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    BOOL mainUI=([K2Helper shared].keyWindow.rootViewController!=nil);
+                    if(mainUI){
+                        NSMutableDictionary *s2=K2State(); s2[@"inProgress"]=@NO; s2[@"streak"]=@0; K2StateSave(s2);
+                        K2Log(@"stage3: launch marked stable (15s + main UI); hits so far: %@", K2HitSummary());
+                    } else {
+                        K2Log(@"stage3: root VC not present yet — marker kept (launch not counted as stable)");
+                    }
                 });
             });
         }];
-        if(K2SafeMode){ K2Log(@"SAFE MODE: all hooks skipped. Open settings and turn off features, or wait for a stable launch."); return; }
-        // --- infrastructure swizzles ---
-        K2Swizzle([NSUserDefaults class], @selector(boolForKey:), @selector(k2_boolForKey:));
-        K2Swizzle([UIViewController class], @selector(viewDidAppear:), @selector(k2_viewDidAppear:));
-        K2Swizzle([UIView class], @selector(didMoveToWindow), @selector(k2_didMoveToWindow));
-        K2Swizzle([UILabel class], @selector(setText:), @selector(k2_setText:));
-        if(K2B(@"confirmSend", NO)) K2Swizzle([UIControl class], @selector(sendAction:to:forEvent:), @selector(k2_sendAction:to:forEvent:));
-        // --- deferred, per-feature gated installs ---
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            @try{ K2HookPremiumGetters(); }@catch(__unused id e){ K2Log(@"premium hook error"); }
-            @try{ K2HookReadUpTo(); }@catch(__unused id e){ K2Log(@"readUpTo hook error"); }
-            @try{ K2HookByPattern(@[@"markAsRead"], @[@"messaging",@"chat"], @"read-hide", @"hideReadReceipt"); }@catch(__unused id e){ K2Log(@"read hook error"); }
-            @try{ K2HookOperationObserver(); }@catch(__unused id e){ K2Log(@"op observer error"); }
-            @try{ K2HookByPattern(@[@"unsendMessage",@"destroyMessage"], @[@"messaging",@"operation",@"service"], @"unsend-block", @"blockUnsend"); }@catch(__unused id e){ K2Log(@"unsend hook error"); }
-            @try{ K2HookSecondary(); }@catch(__unused id e){ K2Log(@"secondary hook error"); }
-            @try{ K2HookAge(); }@catch(__unused id e){ K2Log(@"age hook error"); }
-            @try{ K2InstallFont(); }@catch(__unused id e){ K2Log(@"font install error"); }
-            @try{ K2DiscoveryLog(); }@catch(__unused id e){ K2Log(@"discovery error"); }
-            K2Log(@"deferred hooks done; hits: %@", K2HitSummary());
-        });
     }
 }
