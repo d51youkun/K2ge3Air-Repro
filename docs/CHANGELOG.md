@@ -1,5 +1,46 @@
 # 変更履歴
 
+## v1.2.0 (2026-12-10) — RUIN 0.5.23/0.5.4 解析の反映 (機能追加)
+
+RUIN 公式リリース (tqmane/ruin-release) の最新版 0.5.4 の解析
+(docs/RUIN.md 追記分) を反映。いずれも 26.19.0 バイナリの strings で
+セレクタ/クラス名の実在を照合した上で、実行時にもクラス名フィルタと
+型エンコーディング検証を通ったものだけにフックする。実機未確認。
+
+- **操作確認アラート (通話/カメラ/切断)**: RUIN 方式の汎用保留レコード
+  (元の呼び出しを保存し、UIAlertController 承認後に元セレクタを再
+  ディスパッチ) で実装。対象は通話開始 (didTapStartFreeCall: /
+  didTapStartVideoCall: / startAudioCall: / startVideoCall:)、カメラ
+  (turnOnCamera:、OFF 時は確認しない)、切断 (disconnect: /
+  disconnect:forEvent:)。クラス名に call/voip/ncx を含むものだけに限定。
+  NCXGroupCall の close: は RUIN 自身も未フックのため触らない。
+  設定トグルは通話/カメラ/切断で分離 (既定 OFF)。静的根拠 B。
+- **着せ替えマイテーマ登録 (実験的)**: 純正テーマ管理画面の表示時に
+  CoreData コンテキストを捕捉し、「Theme 2」スキーマの
+  OwnedThemeProduct へ書き込み (productID / productAvailability /
+  installedTime、同一 productID はスキップ、スキーマ不一致なら中止)。
+  テーマ画面に「ダウンロード済みをマイテーマに登録」導線を追加。
+  **自動適用は実装しない** (RUIN 最新版でも未成立)。適用は純正の
+  マイテーマ画面から。didApplyPackage:/didFailToApplyPackage: は
+  観測のみ追加。静的根拠 B。
+- **ミュート送信**: ネイティブ長押しメニューのゲート
+  isMuteSupported (SendButtonLongPress 系) を ABI 検証付きで解放し、
+  RawPremiumMuteMessageEnabledKey 等のフラグも併用。チャット画面では
+  キーパス (chatViewModel.sendButtonLongPressViewModel) を実行時
+  プローブして結果をログに残す。静的根拠 B。
+- **サブ端末ログイン切替**: isSecondaryDevice の回答を設定
+  (secondaryMode) 連動に変更し、ログイン画面
+  (SecondaryLoginViewController) に切替ボタンを注入。純正のモード
+  ボタン (showPrimaryDeviceLoginButtonPressed /
+  showQRCodeLoginButtonPressed) は観測のみ。切替は再起動後に適用。
+  静的根拠 B。
+- **季節・トークエフェクト期間制限解除は見送り**: getChatEffectMetaList
+  自体は 26.19.0 に実在するが、RUIN 方式は既読トラッキングで捕捉した
+  Thrift リクエスト文脈が前提で、安全に捕捉する手段が未確定。
+  v1.2.0 では ChatEffect 系クラスの discovery ログ出力のみ追加。
+- パッケージ仕様は v1.1.2 から不変 (Bundle ID jp.naver.line2、
+  ファイル共有 2 キー)。
+
 ## v1.1.2 (2026-12-10) — 複数インストール対応 (App ID 変更)
 
 E-Sign でのインストール失敗 (純正 LINE と同一 ID が原因の可能性) を受け、
