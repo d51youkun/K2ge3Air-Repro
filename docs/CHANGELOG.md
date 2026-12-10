@@ -1,5 +1,22 @@
 # 変更履歴
 
+## v1.1.2 (2026-12-10) — 複数インストール対応 (App ID 変更)
+
+E-Sign でのインストール失敗 (純正 LINE と同一 ID が原因の可能性) を受け、
+ユーザーの新ルール「改造 IPA は App ID の末尾に 2 を付ける」を適用。
+dylib 本体は v1.1.1 と同一で、変更はパッケージ側のみ。実機未確認。
+
+- 本体 Bundle ID: `jp.naver.line` → `jp.naver.line2`
+  (純正 LINE と並べてインストール可能。データは純正とは別になる)
+- 拡張機能 (appex 7 個) の ID も接頭辞を `jp.naver.line2` に統一。
+  本体 ID を参照するキー (WKCompanionAppBundleIdentifier 等、
+  NSExtension 配下を含む) も同規則で追随
+- アプリグループ ID (group.*) とキーチェーン関連の値は変更していない
+  (本体/拡張間の不整合を避けるため。署名ツール側の扱いに委ねる)
+- 実装: `tools/patch_plist.py` を拡張し注入工程に恒常組み込み。
+  `tools/verify_ipa.py` に ID チェック (本体 = jp.naver.line2、
+  全 appex が同接頭辞で旧 ID 残り 0 個) を追加し恒常化
+
 ## v1.1.1 (2026-12-09) — 実機報告を受けたバグ修正
 
 iPad Pro M5 実機 (v1.1.0) の報告: (1) アプリが落ちる、(2) 設定画面を
