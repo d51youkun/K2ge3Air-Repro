@@ -1,4 +1,13 @@
-// K2ge3Air-Repro v1.1.1 — clean-room reimplementation (no original code).
+// K2ge3Air-Repro v1.2.0 — clean-room reimplementation (no original code).
+// v1.2.0: RUIN 0.5.23/0.5.4 analysis applied (see docs/RUIN.md): generic
+// pending-record confirmation for call start / camera on / call end,
+// experimental My-Themes registration via the captured OwnedThemeProduct
+// CoreData context (registration only — applying stays with LINE's own
+// My Themes screen, exactly RUIN's shipping behaviour), mute-send via the
+// native SendButtonLongPress view-model gate, and a secondary-login mode
+// toggle wired into the login screen. Seasonal chat effects are deferred
+// (discovery logging only): the meta-rewrite needs LINE's Thrift request
+// context, which we cannot capture safely yet.
 // v1.1.1 (device-report fixes): settings table rewritten with a dedicated
 // cell subclass + prepareForReuse (v1.1.0 ghost/double-drawn rows on scroll);
 // log folder Documents/LINEMod/ is created at the very start of the
@@ -20,11 +29,12 @@
 #import <UIKit/UIKit.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreText/CoreText.h>
+#import <CoreData/CoreData.h>
 #import <objc/runtime.h>
 #include <string.h>
 #include <stdlib.h>
 
-#define K2_VERSION @"1.1.1"
+#define K2_VERSION @"1.2.0"
 
 // ================= prefs / log / hits =================
 static BOOL K2B(NSString *key, BOOL def){
@@ -167,7 +177,12 @@ static void K2StateSave(NSDictionary *d){ [d writeToFile:K2StatePath() atomicall
 - (void)installButton;
 - (void)toast:(NSString*)msg;
 - (UIViewController*)topVC;
+- (void)k2_toggleLoginMode;
 @end
+// Implemented in the v1.2.0 section below; called from the viewDidAppear hook.
+static void K2OnVCAppeared(UIViewController *vc);
+// Implemented in the v1.2.0 section below; called from K2ThemeVC.
+static void K2ThemeRegisterDownloaded(NSArray<NSDictionary*> *jobs, void (^done)(NSString *summary));
 
 // ================= sub VCs =================
 @interface K2ReadersVC : UIViewController <UITableViewDataSource, UITableViewDelegate>
@@ -236,9 +251,10 @@ static void K2StateSave(NSDictionary *d){ [d writeToFile:K2StatePath() atomicall
     [self btn:@"テーマショップを開く" y:245 action:@selector(k2_shop)];
     [self btn:@"LINEのテーマ設定を開く" y:295 action:@selector(k2_themeSettings)];
     [self btn:@"ダウンロード済み一覧をログに出力" y:345 action:@selector(k2_list)];
-    self.status=[[UILabel alloc] initWithFrame:CGRectMake(20,400,w-40,180)];
+    [self btn:@"ダウンロード済みをマイテーマに登録 (実験的)" y:395 action:@selector(k2_register)];
+    self.status=[[UILabel alloc] initWithFrame:CGRectMake(20,450,w-40,220)];
     self.status.numberOfLines=0; self.status.font=[UIFont systemFontOfSize:12]; self.status.textColor=[UIColor secondaryLabelColor];
-    self.status.text=@"RUIN方式: shop.line-scdn.net の theme.zip URLを組み立てて直接取得します。\nマイテーマへの登録は LINE の CoreData (OwnedThemeProduct) への書き込みが必要で、ABI未検証のためこの版では行いません (ダウンロードまで)。適用はLINEのテーマ設定から行ってください。サーバーが応答しない場合は取得できません。";
+    self.status.text=@"RUIN方式: shop.line-scdn.net の theme.zip URLを組み立てて直接取得します。\n【v1.2.0】マイテーマ登録 (実験的): 先に「LINEのテーマ設定を開く」から純正のテーマ管理画面を一度開いてください (登録先のCoreDataコンテキストを捕捉します)。その後この画面に戻って登録ボタンを押すと、OwnedThemeProduct へ書き込みを試みます。登録できても適用はされません — 適用は純正のマイテーマ画面で選んでください (RUINでも自動適用は未成立)。サーバーが応答しない場合は取得できません。";
     [self.view addSubview:self.status];
 }
 + (NSString*)themeURLForID:(NSString*)pid version:(NSString*)ver{
@@ -278,6 +294,25 @@ static void K2StateSave(NSDictionary *d){ [d writeToFile:K2StatePath() atomicall
 - (void)k2_list{
     NSArray *files=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:[self themesDir] error:nil];
     K2Log(@"theme files: %@", files); [[K2Helper shared] toast:[NSString stringWithFormat:@"%lu 件 (詳細はログ)", (unsigned long)files.count]];
+}
+// v1.2.0: hand the downloaded zips to the registration bridge implemented
+// in the v1.2.0 section (K2ThemeRegisterDownloaded). Result comes back as
+// a human-readable summary string for the status label + the log.
+- (void)k2_register{
+    NSArray *files=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:[self themesDir] error:nil];
+    NSMutableArray *jobs=[NSMutableArray array];
+    for(NSString *f in files){
+        if(![f hasSuffix:@".zip"]) continue;
+        NSString *base=[f stringByDeletingPathExtension]; // "<pid>-<version>"
+        NSRange r=[base rangeOfString:@"-" options:NSBackwardsSearch];
+        if(r.location==NSNotFound) continue;
+        [jobs addObject:@{@"pid":[base substringToIndex:r.location], @"path":[[self themesDir] stringByAppendingPathComponent:f]}];
+    }
+    if(jobs.count==0){ self.status.text=@"登録対象の theme.zip がありません。先にダウンロードしてください。"; return; }
+    self.status.text=@"登録を試みています… (結果はログにも残ります)";
+    K2ThemeRegisterDownloaded(jobs, ^(NSString *summary){
+        self.status.text=summary;
+    });
 }
 @end
 
@@ -383,11 +418,15 @@ self.sections=@[
 @{@"t":@"音声入力ボタンを隠す (実験的)",@"k":@"hideVoiceInput",@"d":@NO},
 @{@"t":@"送信時に確認",@"k":@"confirmSend",@"d":@NO},
 @{@"t":@"送信確認する最低人数 (0=全グループ)",@"intk":@"confirmMinMembers"},
+@{@"t":@"通話開始時に確認 (RUIN方式)",@"k":@"confirmCall",@"d":@NO},
+@{@"t":@"カメラON時に確認 (RUIN方式)",@"k":@"confirmCamera",@"d":@NO},
+@{@"t":@"通話終了時に確認 (RUIN方式)",@"k":@"confirmEndCall",@"d":@NO},
 @{@"t":@"年齢確認をスキップ",@"k":@"bypassAge",@"d":@NO},
 @{@"t":@"カスタムフォント (OTF/TTF)",@"k":@"customFont",@"d":@NO},
 @{@"t":@"フォントファイルを選択",@"act":@"font"},
 @{@"t":@"Markdown有効化 (実験的)",@"k":@"enableMarkdown",@"d":@NO},
 @{@"t":@"iPadとしてログイン (再ログイン必要)",@"k":@"ipadLogin",@"d":@NO},
+@{@"t":@"サブ端末モード (ON=サブ端末 / 切替は再起動後)",@"k":@"secondaryMode",@"d":@YES},
 @{@"t":@"テーマDL・管理 (RUIN方式)",@"act":@"themes"},
 @{@"t":@"MID検索・コピー",@"act":@"mid"},
 @{@"t":@"次回起動をセーフモードにする",@"k":@"forceSafeNext",@"d":@NO},
@@ -973,6 +1012,7 @@ static void K2SearchSticker(UIView *v, NSMutableArray<NSURL*> *out){
 - (void)k2_viewDidAppear:(BOOL)a{
     [self k2_viewDidAppear:a];
     if(K2SafeMode) return;
+    K2OnVCAppeared(self);
     if([self isKindOfClass:[UITabBarController class]]){
         UITabBarController *tbc=(UITabBarController*)self;
         if(tbc.viewControllers.count>=3 && ![objc_getAssociatedObject(self,@"k2tabdone") boolValue]){
@@ -1079,6 +1119,15 @@ static void K2InstallFont(void){
 }
 
 // ================= iPad-login (secondary device) =================
+// v1.2.0: the answer is no longer a hard YES — it follows the secondaryMode
+// preference, which the user can flip from Settings or from the toggle
+// button injected into the login screen (RUIN 0.5.23 does the same split:
+// mode choice UI on the login screen, applied from the next launch).
+static BOOL K2IsSecondaryImpl(id self, SEL _cmd){
+    (void)self; (void)_cmd;
+    K2Hit(@"secondary.query");
+    return K2B(@"secondaryMode", YES);
+}
 static void K2HookSecondary(void){
     if(!K2B(@"ipadLogin", NO)){ K2Log(@"ipadLogin OFF, skip secondary hook"); return; }
     int n=objc_getClassList(NULL,0); if(n<=0) return;
@@ -1088,8 +1137,8 @@ static void K2HookSecondary(void){
         unsigned int mc=0; Method *methods=class_copyMethodList(classes[i],&mc);
         for(unsigned int j=0;j<mc;j++){
             if([NSStringFromSelector(method_getName(methods[j])) isEqualToString:@"isSecondaryDevice"] && K2IsBoolGetter(methods[j])){
-                method_setImplementation(methods[j],(IMP)K2ReturnYES); hooked++;
-                K2Log(@"secondary hook %@.isSecondaryDevice -> YES", NSStringFromClass(classes[i]));
+                method_setImplementation(methods[j],(IMP)K2IsSecondaryImpl); hooked++;
+                K2Log(@"secondary hook %@.isSecondaryDevice -> secondaryMode pref", NSStringFromClass(classes[i]));
             }
         }
         if(methods) free(methods);
@@ -1125,6 +1174,441 @@ static void K2DiscoveryLog(void){
     free(classes); K2Log(@"discovery candidates logged: %d", found);
 }
 
+// ================= v1.2.0: RUIN 0.5.23/0.5.4-derived features =================
+// All hook points below were cross-checked against the LINE 26.19.0 binary
+// strings (selector/class names present) and are additionally verified at
+// runtime (class-name filter + type-encoding check) before any IMP is
+// replaced; every install and hit is logged. See docs/RUIN.md (0.5.x
+// addendum) for the analysis these are based on.
+
+// Replace a method on one specific class only: if the method is inherited,
+// class_addMethod installs an override on this class so the superclass (and
+// every other subclass) keeps the original implementation.
+static IMP K2ReplaceMethod(Class cls, SEL sel, IMP newIMP){
+    Method m=class_getInstanceMethod(cls, sel);
+    if(!m) return NULL;
+    IMP orig=method_getImplementation(m);
+    if(class_addMethod(cls, sel, newIMP, method_getTypeEncoding(m))) return orig;
+    method_setImplementation(m, newIMP);
+    return orig;
+}
+
+// ---------- (1) Confirmation alerts: call start / camera on / call end ----------
+// RUIN's design: the intercepted call is stored in a generic pending record
+// (target / selector / arguments / original IMP); an alert is shown and, on
+// approval, the original selector is re-dispatched with the saved arguments.
+// NCXGroupCall close: is deliberately NOT hooked (RUIN leaves it alone too:
+// its sender semantics are unverified).
+static NSString *K2ConfirmCat(SEL sel){
+    NSString *s=NSStringFromSelector(sel);
+    if([s isEqualToString:@"turnOnCamera:"]) return @"camera";
+    if([s isEqualToString:@"disconnect:"] || [s isEqualToString:@"disconnect:forEvent:"]) return @"end";
+    return @"call";
+}
+static BOOL K2ConfirmCatEnabled(NSString *cat){
+    if([cat isEqualToString:@"camera"]) return K2B(@"confirmCamera", NO);
+    if([cat isEqualToString:@"end"]) return K2B(@"confirmEndCall", NO);
+    return K2B(@"confirmCall", NO);
+}
+static id K2PendTarget=nil, K2PendA0=nil, K2PendA1=nil;
+static SEL K2PendSel=NULL;
+static IMP K2PendOrig=NULL;
+static NSInteger K2PendArity=0;
+static BOOL K2PendBoolArg=NO, K2PendBoolVal=NO, K2ConfirmBusy=NO;
+static void K2ConfirmClear(void){
+    K2PendTarget=nil; K2PendA0=nil; K2PendA1=nil; K2PendSel=NULL; K2PendOrig=NULL; K2ConfirmBusy=NO;
+}
+static void K2ConfirmDispatch(void){
+    id t=K2PendTarget; SEL s=K2PendSel; IMP o=K2PendOrig;
+    id a0=K2PendA0, a1=K2PendA1; NSInteger ar=K2PendArity; BOOL ba=K2PendBoolArg, bv=K2PendBoolVal;
+    K2ConfirmClear();
+    if(!t || !o) return;
+    @try{
+        if(ar==0) ((void(*)(id,SEL))o)(t,s);
+        else if(ar==1){ if(ba) ((void(*)(id,SEL,BOOL))o)(t,s,bv); else ((void(*)(id,SEL,id))o)(t,s,a0); }
+        else ((void(*)(id,SEL,id,id))o)(t,s,a0,a1);
+    }@catch(__unused id e){ K2Log(@"confirm: re-dispatch threw"); }
+}
+static void K2ConfirmCallOrig(IMP orig, id self, SEL _cmd, NSInteger arity, id a0, id a1, BOOL boolArg, BOOL boolVal){
+    if(!orig) return;
+    if(arity==0) ((void(*)(id,SEL))orig)(self,_cmd);
+    else if(arity==1){ if(boolArg) ((void(*)(id,SEL,BOOL))orig)(self,_cmd,boolVal); else ((void(*)(id,SEL,id))orig)(self,_cmd,a0); }
+    else ((void(*)(id,SEL,id,id))orig)(self,_cmd,a0,a1);
+}
+static void K2ConfirmHandle(id self, SEL _cmd, NSInteger arity, id a0, id a1, BOOL boolArg, BOOL boolVal){
+    NSString *key=[NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]), NSStringFromSelector(_cmd)];
+    NSValue *v=K2OrigIMPs()[key];
+    IMP orig=v? (IMP)[v pointerValue] : NULL;
+    NSString *cat=K2ConfirmCat(_cmd);
+    BOOL gate=!K2SafeMode && K2ConfirmCatEnabled(cat);
+    if([cat isEqualToString:@"camera"] && boolArg && !boolVal) gate=NO; // turning OFF never asks
+    if(!gate || !orig){ K2ConfirmCallOrig(orig, self, _cmd, arity, a0, a1, boolArg, boolVal); return; }
+    @synchronized([K2Helper class]){
+        if(K2ConfirmBusy){ K2Log(@"confirm %@: dropped (another confirmation pending) %@", cat, key); K2Hit(@"confirm.drop"); return; }
+        K2ConfirmBusy=YES; K2PendTarget=self; K2PendSel=_cmd; K2PendA0=a0; K2PendA1=a1;
+        K2PendOrig=orig; K2PendArity=arity; K2PendBoolArg=boolArg; K2PendBoolVal=boolVal;
+    }
+    K2Hit([NSString stringWithFormat:@"confirm.%@.shown", cat]);
+    K2Log(@"confirm %@: holding %@ for approval", cat, key);
+    NSString *title, *msg, *okTitle;
+    if([cat isEqualToString:@"camera"]){ title=@"カメラ確認"; msg=@"カメラをオンにしますか？"; okTitle=@"オンにする"; }
+    else if([cat isEqualToString:@"end"]){ title=@"通話終了の確認"; msg=@"通話を終了しますか？"; okTitle=@"終了する"; }
+    else { title=@"通話確認"; msg=@"通話を開始しますか？"; okTitle=@"開始する"; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *top=[[K2Helper shared] topVC];
+        if(!top){ K2Log(@"confirm: no presenter available; dispatching original"); K2ConfirmDispatch(); return; }
+        UIAlertController *ac=[UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"キャンセル" style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *x){
+            K2Hit([NSString stringWithFormat:@"confirm.%@.cancel", cat]);
+            @synchronized([K2Helper class]){ K2ConfirmClear(); }
+            K2Log(@"confirm %@: cancelled by user", cat);
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:okTitle style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x){
+            K2Hit([NSString stringWithFormat:@"confirm.%@.ok", cat]);
+            K2Log(@"confirm %@: approved; re-dispatching original", cat);
+            K2ConfirmDispatch();
+        }]];
+        [top presentViewController:ac animated:YES completion:nil];
+    });
+}
+static void K2ConfirmWrap0(id self, SEL _cmd){ K2ConfirmHandle(self,_cmd,0,nil,nil,NO,NO); }
+static void K2ConfirmWrap1o(id self, SEL _cmd, id a){ K2ConfirmHandle(self,_cmd,1,a,nil,NO,NO); }
+static void K2ConfirmWrap1b(id self, SEL _cmd, BOOL a){ K2ConfirmHandle(self,_cmd,1,nil,nil,YES,a); }
+static void K2ConfirmWrap2oo(id self, SEL _cmd, id a, id b){ K2ConfirmHandle(self,_cmd,2,a,b,NO,NO); }
+static void K2HookConfirmations(void){
+    if(!K2B(@"confirmCall",NO) && !K2B(@"confirmCamera",NO) && !K2B(@"confirmEndCall",NO)){ K2Log(@"confirm call/camera/end: all OFF, skip"); return; }
+    NSArray<NSString*> *cands=@[@"didTapStartFreeCall:",@"didTapStartVideoCall:",@"startAudioCall:",@"startVideoCall:",@"turnOnCamera:",@"disconnect:",@"disconnect:forEvent:"];
+    int n=objc_getClassList(NULL,0); if(n<=0) return;
+    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    int installed=0;
+    for(int i=0;i<n;i++){
+        NSString *cn=NSStringFromClass(classes[i]); NSString *low=[cn lowercaseString];
+        // Class-name filter keeps unrelated disconnect:/turnOnCamera: owners
+        // (AVFoundation etc.) out; call features live in *Call* / NCX* classes.
+        if(![low containsString:@"call"] && ![low containsString:@"voip"] && ![low containsString:@"ncx"]) continue;
+        for(NSString *ss in cands){
+            SEL sel=NSSelectorFromString(ss);
+            Method m=class_getInstanceMethod(classes[i], sel);
+            if(!m) continue;
+            NSString *key=[NSString stringWithFormat:@"%@|%@", cn, ss];
+            if(K2OrigIMPs()[key]) continue;
+            char *rt=method_copyReturnType(m); BOOL voidRet=(rt&&rt[0]=='v'); if(rt) free(rt);
+            if(!voidRet){ K2Log(@"confirm: %@.%@ non-void return (skip)", cn, ss); continue; }
+            unsigned nargs=method_getNumberOfArguments(m);
+            IMP wrap=NULL;
+            if(nargs==2){ wrap=(IMP)K2ConfirmWrap0; }
+            else if(nargs==3){
+                char *at=method_copyArgumentType(m,2); char c=at?at[0]:0; if(at) free(at);
+                if(c=='@'||c=='#') wrap=(IMP)K2ConfirmWrap1o;
+                else if(c=='B'||c=='c') wrap=(IMP)K2ConfirmWrap1b;
+            } else if(nargs==4){
+                char *a2=method_copyArgumentType(m,2); char *a3=method_copyArgumentType(m,3);
+                BOOL ok=(a2&&(a2[0]=='@'||a2[0]=='#')&&a3&&(a3[0]=='@'||a3[0]=='#'));
+                if(a2) free(a2); if(a3) free(a3);
+                if(ok) wrap=(IMP)K2ConfirmWrap2oo;
+            }
+            if(!wrap){ K2Log(@"confirm: %@.%@ unsupported signature (skip)", cn, ss); continue; }
+            IMP orig=K2ReplaceMethod(classes[i], sel, wrap);
+            if(!orig) continue;
+            K2OrigIMPs()[key]=[NSValue valueWithPointer:(void*)orig];
+            installed++; K2Log(@"confirm hook %@.%@ (cat=%@)", cn, ss, K2ConfirmCat(sel));
+        }
+    }
+    free(classes); K2Log(@"confirm hooks installed: %d", installed);
+}
+
+// ---------- (3) Mute send (native long-press menu) ----------
+// RUIN enables LINE's own long-press menu: the gate is the
+// SendButtonLongPress view model's isMuteSupported (backed by the policy /
+// labs + premium flags). We force that bool getter (ABI-verified) and set
+// the same defaults RUIN sets; the keypath is probed at runtime in chat
+// screens and the outcome logged. If the getter is not a plain ObjC bool
+// getter in this build, we install nothing (RUIN's ABI-mismatch rule).
+static BOOL K2MuteEnabled(void){ return K2B(@"lypMuteMessage", YES) || K2B(@"silentMessage", YES); }
+static BOOL K2MuteSupportedWrap(id self, SEL _cmd){
+    if(!K2SafeMode && K2MuteEnabled()){ K2Hit(@"mute.supported"); return YES; }
+    NSString *key=[NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]), NSStringFromSelector(_cmd)];
+    NSValue *v=K2OrigIMPs()[key]; IMP orig=v? (IMP)[v pointerValue] : NULL;
+    return orig? ((BOOL(*)(id,SEL))orig)(self,_cmd) : NO;
+}
+static void K2HookMuteSend(void){
+    if(!K2MuteEnabled()){ K2Log(@"mute send OFF, skip"); return; }
+    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"RawPremiumMuteMessageEnabledKey"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    SEL sel=NSSelectorFromString(@"isMuteSupported");
+    int n=objc_getClassList(NULL,0); if(n<=0) return;
+    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    int hooked=0;
+    for(int i=0;i<n;i++){
+        Method m=class_getInstanceMethod(classes[i], sel);
+        if(!m) continue;
+        if(!K2IsBoolGetter(m)){ K2Log(@"mute: %@.isMuteSupported ABI mismatch (skip)", NSStringFromClass(classes[i])); continue; }
+        NSString *key=[NSString stringWithFormat:@"%@|isMuteSupported", NSStringFromClass(classes[i])];
+        if(K2OrigIMPs()[key]) continue;
+        IMP orig=K2ReplaceMethod(classes[i], sel, (IMP)K2MuteSupportedWrap);
+        if(orig){ K2OrigIMPs()[key]=[NSValue valueWithPointer:(void*)orig]; hooked++; K2Log(@"mute hook %@.isMuteSupported (ABI ok)", NSStringFromClass(classes[i])); }
+    }
+    free(classes);
+    K2Log(@"mute hooks: %d", hooked);
+    if(hooked==0) K2Log(@"mute: no ObjC bool getter isMuteSupported found — native long-press menu may stay hidden this build; keypath probe runs when a chat opens");
+}
+static int K2MuteProbes=0;
+static void K2ProbeMuteKeypath(UIViewController *vc){
+    if(K2MuteProbes>=5 || !K2MuteEnabled()) return;
+    K2MuteProbes++;
+    @try{
+        id vm=[vc valueForKeyPath:@"chatViewModel.sendButtonLongPressViewModel"];
+        K2Log(@"mute probe: chatViewModel.sendButtonLongPressViewModel -> %@", vm? NSStringFromClass([vm class]) : @"nil");
+        if(vm){
+            @try{ id sup=[vm valueForKey:@"isMuteSupported"]; K2Log(@"mute probe: isMuteSupported via KVC -> %@", sup); }@catch(__unused id e){ K2Log(@"mute probe: isMuteSupported KVC threw"); }
+            @try{ id pol=[vm valueForKey:@"policy"]; K2Log(@"mute probe: policy -> %@", pol? NSStringFromClass([pol class]) : @"nil"); }@catch(__unused id e){}
+        }
+    }@catch(__unused id e){ K2Log(@"mute probe: keypath threw (chat VC shape differs in this build)"); }
+}
+
+// ---------- (2) My Themes registration (OwnedThemeProduct) ----------
+// RUIN registers into LINE's own CoreData store ("Theme 2" schema,
+// OwnedThemeProduct) using a context captured while LINE's theme
+// management UI is on screen; the package is then applied by the user in
+// LINE's My Themes screen — automatic applying is unimplemented even in
+// RUIN (no callable DynamicThemeApplier ABI), so we do not attempt it.
+static NSManagedObjectContext *K2ThemeCtx=nil;
+static void K2CaptureThemeContext(id obj, NSString *src, int depth){
+    if(!obj || depth>2 || K2ThemeCtx) return;
+    if([obj isKindOfClass:[NSManagedObjectContext class]]){
+        K2ThemeCtx=(NSManagedObjectContext*)obj;
+        K2Log(@"theme: captured NSManagedObjectContext via %@", src);
+        K2Hit(@"theme.ctxcapture");
+        return;
+    }
+    for(NSString *k in @[@"managedObjectContext",@"context",@"moc",@"viewContext",@"coreDataContext"]){
+        @try{ id v=[obj valueForKey:k]; if(v) K2CaptureThemeContext(v, [NSString stringWithFormat:@"%@.%@", src, k], depth+1); if(K2ThemeCtx) return; }@catch(__unused id e){}
+    }
+    if(depth<2){
+        for(NSString *k in @[@"viewModel",@"repository",@"themeRepository",@"store",@"interactor",@"presenter",@"model"]){
+            @try{ id v=[obj valueForKey:k]; if(v) K2CaptureThemeContext(v, [NSString stringWithFormat:@"%@.%@", src, k], depth+1); if(K2ThemeCtx) return; }@catch(__unused id e){}
+        }
+    }
+}
+static void K2ThemeRegisterDownloaded(NSArray<NSDictionary*> *jobs, void (^done)(NSString *summary)){
+    NSManagedObjectContext *ctx=K2ThemeCtx;
+    if(!ctx){
+        NSString *s=@"登録できません: 純正のテーマ管理画面がまだ開かれていないため、登録先 (CoreData) を捕捉できていません。先に「LINEのテーマ設定を開く」からテーマ管理画面を一度表示してから、もう一度お試しください。";
+        K2Log(@"theme register: no captured context (jobs=%lu)", (unsigned long)jobs.count);
+        if(done) done(s);
+        return;
+    }
+    [ctx performBlock:^{
+        NSManagedObjectModel *model=ctx.persistentStoreCoordinator.managedObjectModel;
+        NSEntityDescription *entity=model.entitiesByName[@"OwnedThemeProduct"] ?: model.entitiesByName[@"ManagedOwnedThemeProduct"];
+        if(!entity){
+            NSString *s=@"登録できません: OwnedThemeProduct エンティティが見つかりませんでした (スキーマ不一致のため中止しました)。";
+            K2Log(@"theme register: entity not found (model entities=%lu)", (unsigned long)model.entitiesByName.count);
+            dispatch_async(dispatch_get_main_queue(), ^{ if(done) done(s); });
+            return;
+        }
+        NSDictionary *attrs=entity.attributesByName;
+        if(!attrs[@"productID"]){
+            NSString *s=@"登録できません: OwnedThemeProduct に productID 属性がありません (スキーマ不一致のため中止しました)。";
+            K2Log(@"theme register: productID attribute missing; attrs=%@", attrs.allKeys);
+            dispatch_async(dispatch_get_main_queue(), ^{ if(done) done(s); });
+            return;
+        }
+        K2Log(@"theme register: entity=%@ attrs=%@", entity.name, attrs.allKeys);
+        NSMutableArray<NSString*> *lines=[NSMutableArray array];
+        NSInteger okCount=0, skipCount=0, failCount=0;
+        for(NSDictionary *job in jobs){
+            NSString *pid=job[@"pid"];
+            @try{
+                NSFetchRequest *fr=[NSFetchRequest fetchRequestWithEntityName:entity.name];
+                fr.predicate=[NSPredicate predicateWithFormat:@"productID == %@", pid];
+                NSUInteger cnt=[ctx countForFetchRequest:fr error:nil];
+                if(cnt!=NSNotFound && cnt>0){ skipCount++; [lines addObject:[NSString stringWithFormat:@"%@: 登録済みのためスキップ", pid]]; K2Log(@"theme register: %@ already present (%lu) — skip", pid, (unsigned long)cnt); continue; }
+                NSManagedObject *obj=[NSEntityDescription insertNewObjectForEntityForName:entity.name inManagedObjectContext:ctx];
+                [obj setValue:pid forKey:@"productID"];
+                if(attrs[@"productAvailability"]) [obj setValue:@1 forKey:@"productAvailability"];
+                NSAttributeDescription *it=attrs[@"installedTime"];
+                if(it){
+                    switch(it.attributeType){
+                        case NSDateAttributeType: [obj setValue:[NSDate date] forKey:@"installedTime"]; break;
+                        case NSDoubleAttributeType: case NSFloatAttributeType: case NSDecimalAttributeType:
+                            [obj setValue:@([[NSDate date] timeIntervalSince1970]) forKey:@"installedTime"]; break;
+                        case NSInteger16AttributeType: case NSInteger32AttributeType: case NSInteger64AttributeType:
+                            [obj setValue:@((long long)[[NSDate date] timeIntervalSince1970]) forKey:@"installedTime"]; break;
+                        default: K2Log(@"theme register: installedTime attribute type %lu not set", (unsigned long)it.attributeType); break;
+                    }
+                }
+                okCount++; [lines addObject:[NSString stringWithFormat:@"%@: 登録しました", pid]];
+                K2Log(@"theme register: inserted %@ productID=%@", entity.name, pid);
+            }@catch(__unused id e){ failCount++; [lines addObject:[NSString stringWithFormat:@"%@: 登録に失敗", pid]]; K2Log(@"theme register: insert threw for %@", pid); }
+        }
+        NSError *err=nil;
+        BOOL saved=[ctx save:&err];
+        if(!saved) K2Log(@"theme register: context save failed: %@", err);
+        // Our own registry (independent of LINE's store) for the UI/log.
+        @try{
+            NSString *rp=[[K2DataDir() stringByAppendingPathComponent:@"themes"] stringByAppendingPathComponent:@"registered.plist"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:[rp stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+            NSMutableDictionary *reg=[[NSDictionary dictionaryWithContentsOfFile:rp] mutableCopy] ?: [NSMutableDictionary dictionary];
+            for(NSDictionary *job in jobs) reg[job[@"pid"]]=[NSDate date];
+            [reg writeToFile:rp atomically:YES];
+        }@catch(__unused id e){}
+        K2Hit(@"theme.register");
+        NSString *summary=[NSString stringWithFormat:@"登録結果 (保存=%@): 登録 %ld / スキップ %ld / 失敗 %ld\n%@\n適用は純正のマイテーマ画面で選んでください。", saved?@"成功":@"失敗", (long)okCount, (long)skipCount, (long)failCount, [lines componentsJoinedByString:@"\n"]];
+        K2Log(@"theme register done: %@", summary);
+        dispatch_async(dispatch_get_main_queue(), ^{ if(done) done(summary); });
+    }];
+}
+// Observation only: RUIN gates its "applied" marker on these callbacks.
+static void K2ThemeApplyWrap(id self, SEL _cmd, id arg){
+    NSString *key=[NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]), NSStringFromSelector(_cmd)];
+    K2Hit([NSString stringWithFormat:@"theme.observe.%@", NSStringFromSelector(_cmd)]);
+    K2Log(@"theme observe: %@ arg=%@", key, arg);
+    NSValue *v=K2OrigIMPs()[key]; IMP orig=v? (IMP)[v pointerValue] : NULL;
+    if(orig) ((void(*)(id,SEL,id))orig)(self,_cmd,arg);
+}
+static void K2HookThemeObserve(void){
+    int n=objc_getClassList(NULL,0); if(n<=0) return;
+    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    int hooked=0;
+    for(NSString *ss in @[@"didApplyPackage:",@"didFailToApplyPackage:"]){
+        SEL sel=NSSelectorFromString(ss);
+        for(int i=0;i<n;i++){
+            NSString *cn=NSStringFromClass(classes[i]);
+            if(![cn containsString:@"Theme"]) continue;
+            Method m=class_getInstanceMethod(classes[i], sel);
+            if(!m) continue;
+            char *rt=method_copyReturnType(m); BOOL voidRet=(rt&&rt[0]=='v'); if(rt) free(rt);
+            char *at=method_copyArgumentType(m,2); BOOL objArg=(at&&(at[0]=='@'||at[0]=='#')); if(at) free(at);
+            if(!voidRet || method_getNumberOfArguments(m)!=3 || !objArg) continue;
+            NSString *key=[NSString stringWithFormat:@"%@|%@", cn, ss];
+            if(K2OrigIMPs()[key]) continue;
+            IMP orig=K2ReplaceMethod(classes[i], sel, (IMP)K2ThemeApplyWrap);
+            if(orig){ K2OrigIMPs()[key]=[NSValue valueWithPointer:(void*)orig]; hooked++; K2Log(@"theme observe hook %@.%@", cn, ss); }
+        }
+    }
+    free(classes); K2Log(@"theme observe hooks: %d", hooked);
+}
+
+// ---------- (4) Secondary-login mode toggle ----------
+// Observation wrappers for the login screen's own mode buttons (RUIN hooks
+// the same selectors): log-only, the original action always runs.
+static void K2LoginObserveHit(id self, SEL _cmd){
+    K2Hit(@"login.button");
+    K2Log(@"login observe: %@.%@", NSStringFromClass([self class]), NSStringFromSelector(_cmd));
+}
+static void K2LoginWrap0(id self, SEL _cmd){
+    K2LoginObserveHit(self,_cmd);
+    NSString *key=[NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]), NSStringFromSelector(_cmd)];
+    NSValue *v=K2OrigIMPs()[key]; IMP orig=v? (IMP)[v pointerValue] : NULL;
+    if(orig) ((void(*)(id,SEL))orig)(self,_cmd);
+}
+static void K2LoginWrap1(id self, SEL _cmd, id a){
+    K2LoginObserveHit(self,_cmd);
+    NSString *key=[NSString stringWithFormat:@"%@|%@", NSStringFromClass([self class]), NSStringFromSelector(_cmd)];
+    NSValue *v=K2OrigIMPs()[key]; IMP orig=v? (IMP)[v pointerValue] : NULL;
+    if(orig) ((void(*)(id,SEL,id))orig)(self,_cmd,a);
+}
+static void K2HookLoginObserve(void){
+    if(!K2B(@"ipadLogin", NO)){ K2Log(@"login observe: ipadLogin OFF, skip"); return; }
+    NSArray<NSString*> *names=@[@"showPrimaryDeviceLoginButtonPressed",@"showQRCodeLoginButtonPressed",@"showPrimaryDeviceLoginButtonPressed:",@"showQRCodeLoginButtonPressed:"];
+    int n=objc_getClassList(NULL,0); if(n<=0) return;
+    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    int hooked=0;
+    for(int i=0;i<n;i++){
+        NSString *cn=NSStringFromClass(classes[i]);
+        if(![cn containsString:@"Login"]) continue;
+        for(NSString *ss in names){
+            SEL sel=NSSelectorFromString(ss);
+            Method m=class_getInstanceMethod(classes[i], sel);
+            if(!m) continue;
+            char *rt=method_copyReturnType(m); BOOL voidRet=(rt&&rt[0]=='v'); if(rt) free(rt);
+            if(!voidRet) continue;
+            unsigned nargs=method_getNumberOfArguments(m);
+            IMP wrap=NULL;
+            if(nargs==2) wrap=(IMP)K2LoginWrap0;
+            else if(nargs==3){ char *at=method_copyArgumentType(m,2); if(at&&(at[0]=='@'||at[0]=='#')) wrap=(IMP)K2LoginWrap1; if(at) free(at); }
+            if(!wrap) continue;
+            NSString *key=[NSString stringWithFormat:@"%@|%@", cn, ss];
+            if(K2OrigIMPs()[key]) continue;
+            IMP orig=K2ReplaceMethod(classes[i], sel, wrap);
+            if(orig){ K2OrigIMPs()[key]=[NSValue valueWithPointer:(void*)orig]; hooked++; K2Log(@"login observe hook %@.%@", cn, ss); }
+        }
+    }
+    free(classes); K2Log(@"login observe hooks: %d", hooked);
+}
+@implementation K2Helper (K2Login)
+- (void)k2_toggleLoginMode{
+    BOOL cur=K2B(@"secondaryMode", YES);
+    K2S(@"secondaryMode", !cur); [[NSUserDefaults standardUserDefaults] synchronize];
+    K2Hit(@"login.modeToggle");
+    K2Log(@"secondaryMode -> %d (applies from next launch)", !cur);
+    NSString *msg=[NSString stringWithFormat:@"ログイン方式を「%@」に切り替えました。LINEを完全終了して再起動すると、次回起動から適用されます。ログイン済みの状態では変更されません。", !cur? @"サブ端末モード" : @"通常モード"];
+    UIViewController *top=[self topVC]; if(!top) return;
+    UIAlertController *ac=[UIAlertController alertControllerWithTitle:@"ログイン方式" message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [top presentViewController:ac animated:YES completion:nil];
+}
+@end
+
+// Per-VC-appear work for the v1.2.0 features (called from the
+// UIViewController viewDidAppear hook installed at stage 1).
+static void K2OnVCAppeared(UIViewController *vc){
+    NSString *cn=NSStringFromClass([vc class]);
+    if([cn containsString:@"Theme"]){ @try{ K2CaptureThemeContext(vc, cn, 0); }@catch(__unused id e){} }
+    if([cn containsString:@"ChatViewController"]) K2ProbeMuteKeypath(vc);
+    if(K2B(@"ipadLogin", NO) && [cn containsString:@"SecondaryLogin"]){
+        UIView *view=vc.view;
+        if(view && ![view viewWithTag:987657]){
+            UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
+            b.tag=987657;
+            b.translatesAutoresizingMaskIntoConstraints=NO;
+            b.backgroundColor=[UIColor colorWithRed:0.02 green:0.72 blue:0.32 alpha:0.92];
+            b.layer.cornerRadius=8;
+            [b setTitle:@"K2: ログイン方式を切り替え" forState:UIControlStateNormal];
+            [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            b.titleLabel.font=[UIFont boldSystemFontOfSize:14];
+            [b addTarget:[K2Helper shared] action:@selector(k2_toggleLoginMode) forControlEvents:UIControlEventTouchUpInside];
+            [view addSubview:b];
+            [NSLayoutConstraint activateConstraints:@[
+                [b.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
+                [b.bottomAnchor constraintEqualToAnchor:view.safeAreaLayoutGuide.bottomAnchor constant:-16],
+                [b.widthAnchor constraintEqualToConstant:280],
+                [b.heightAnchor constraintEqualToConstant:44],
+            ]];
+            K2Log(@"secondary login toggle button injected into %@", cn);
+        }
+    }
+}
+
+// ---------- (5) Seasonal chat effects: discovery only this version ----------
+// RUIN rewrites the period windows in the server-provided effect metadata
+// (fetched via getChatEffectMetaList using a request context captured from
+// read tracking). We cannot capture that Thrift context safely yet, so
+// v1.2.0 only dumps the relevant classes/methods to the log; no behaviour
+// is changed. Implementing the rewrite is future work once a device log
+// shows the concrete fetch path.
+static void K2DiscoveryLog120(void){
+    NSArray<NSString*> *subs=@[@"ChatEffect",@"SendButtonLongPress",@"NCXFreeCall",@"NCXGroupCall"];
+    int n=objc_getClassList(NULL,0); if(n<=0) return;
+    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    for(NSString *sub in subs){
+        int logged=0;
+        for(int i=0;i<n && logged<12;i++){
+            NSString *cn=NSStringFromClass(classes[i]);
+            if(![cn containsString:sub]) continue;
+            unsigned int mc=0; Method *methods=class_copyMethodList(classes[i],&mc);
+            NSMutableArray *names=[NSMutableArray array];
+            for(unsigned int j=0;j<mc && j<40;j++) [names addObject:NSStringFromSelector(method_getName(methods[j]))];
+            if(methods) free(methods);
+            K2Log(@"discovery120 %@ (%u methods): %@", cn, mc, [names componentsJoinedByString:@", "]);
+            logged++;
+        }
+        K2Log(@"discovery120 %@ classes logged: %d", sub, logged);
+    }
+    free(classes);
+}
+
 // ================= init =================
 // v1.1.1 staging (crash isolation):
 //  stage 0 (constructor): create the log folder/file and decide safe mode.
@@ -1156,7 +1640,12 @@ static void K2InstallFeatureHooks(void){
     @try{ K2Log(@"stage2: installing hook: secondary device"); K2HookSecondary(); }@catch(__unused id e){ K2Log(@"stage2: secondary hook error"); }
     @try{ K2Log(@"stage2: installing hook: age verification"); K2HookAge(); }@catch(__unused id e){ K2Log(@"stage2: age hook error"); }
     @try{ K2Log(@"stage2: installing hook: custom font"); K2InstallFont(); }@catch(__unused id e){ K2Log(@"stage2: font install error"); }
+    @try{ K2Log(@"stage2: installing hook: confirmations (call/camera/end)"); K2HookConfirmations(); }@catch(__unused id e){ K2Log(@"stage2: confirmations hook error"); }
+    @try{ K2Log(@"stage2: installing hook: mute send"); K2HookMuteSend(); }@catch(__unused id e){ K2Log(@"stage2: mute hook error"); }
+    @try{ K2Log(@"stage2: installing hook: theme apply observe"); K2HookThemeObserve(); }@catch(__unused id e){ K2Log(@"stage2: theme observe error"); }
+    @try{ K2Log(@"stage2: installing hook: login observe"); K2HookLoginObserve(); }@catch(__unused id e){ K2Log(@"stage2: login observe error"); }
     @try{ K2Log(@"stage2: discovery log"); K2DiscoveryLog(); }@catch(__unused id e){ K2Log(@"stage2: discovery error"); }
+    @try{ K2Log(@"stage2: discovery log (v1.2.0 targets)"); K2DiscoveryLog120(); }@catch(__unused id e){ K2Log(@"stage2: discovery120 error"); }
     K2Log(@"stage2: deferred hooks done; hits: %@", K2HitSummary());
 }
 __attribute__((constructor)) static void K2Init(void){
