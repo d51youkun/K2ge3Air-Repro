@@ -1,5 +1,32 @@
 # 変更履歴
 
+## v1.2.1 (2026-12-10) — クラッシュ真因の修正 + 切り分け計装 (パッチ)
+
+2026-12-09 の実機クラッシュログ (.ips 5件) は全て自前コードの
+`K2HitSummary` が起点だった (doesNotRecognizeSelector で SIGABRT 4件、
+objc_msgSend の EXC_BAD_ACCESS 1件。呼び出し元は設定画面 viewDidLoad と
+初期化ブロック)。2026-12-10 の v1.2.0「ログイン画面直後に落ちる」も
+初期化経路から同じ関数を呼ぶため同一真因の可能性が高い。
+
+- **真因**: 本ソースは ARC 無効でビルドされるのに、
+  `K2Hits()` / `K2LogDir()` / `K2OrigIMPs()` / `K2SendButtons()` が
+  autorelease されたオブジェクトを retain なしで static に保持していた。
+  autorelease プールが解放されるとダングリングポインタになり、
+  解放済み/再利用されたメモリへのメッセージ送信が
+  doesNotRecognizeSelector 例外や不正アクセスになっていた。
+- **修正**: 上記4か所を +1 所有 (alloc/init・copy・retain) に変更。
+  操作確認の保留参照 (target/引数) と捕捉した CoreData コンテキストも
+  retain/release で所有を明確化。`K2Hit` / `K2HitSummary` は型チェック
+  (isKindOfClass) と全体の @try/@catch で「絶対に落とさない」形にした。
+- **計装**: stage2 のフック導入を 0.25 秒間隔に分散し、各フックの直前に
+  フック名を `Documents/LINEMod/last_hook.txt` へ同期書き込み
+  (fflush+fsync、全完了で `ALL_DONE`)。次回起動時に前回のチェック
+  ポイントをログへ記録する。セーフモード起動時は `SAFE_MODE` を
+  記録するので、そこで落ちればフック無関係と切り分けられる。
+  セーフモードの可視化は設定画面フッターとログに既存。
+- 機能・設定・Bundle ID (jp.naver.line2)・ファイル共有キーは v1.2.0
+  のまま。実機未確認。
+
 ## v1.2.0 (2026-12-10) — RUIN 0.5.23/0.5.4 解析の反映 (機能追加)
 
 RUIN 公式リリース (tqmane/ruin-release) の最新版 0.5.4 の解析
