@@ -1,4 +1,23 @@
-// K2ge3Air-Repro v1.2.0 — clean-room reimplementation (no original code).
+// K2ge3Air-Repro v1.2.1 — clean-room reimplementation (no original code).
+// v1.2.1 (crash fix + isolation instrumentation, no new features): the
+// 2026-12-09 .ips files (5 crashes) all point at K2HitSummary —
+// doesNotRecognizeSelector (SIGABRT) and objc_msgSend bad access. Root
+// cause: this file is built WITHOUT ARC, and K2Hits()/K2LogDir()/
+// K2OrigIMPs()/K2SendButtons() stored autoreleased objects in statics
+// without retaining them, so after the pool drained they were dangling
+// pointers; messaging freed/reused memory then threw or faulted. All
+// statics now own their objects (+1), pending-confirmation and theme
+// context references are retained, and K2Hit/K2HitSummary are fully
+// type-checked and @try-guarded so summary generation can never crash.
+// Device report 2026-12-10 — v1.2.0 in AppNext/LiveContainer shows the
+// login screen, then drops to the home screen ~1 s later (stage-3 log and
+// settings footer both call K2HitSummary, so likely the same root cause).
+// Each stage-2 hook now writes its name synchronously
+// (fflush+fsync) to Documents/LINEMod/last_hook.txt before installing
+// ("ALL_DONE" when finished), installs are dispersed 0.25 s apart, and the
+// next launch logs the previous launch's final checkpoint — so one more
+// crash identifies the exact hook. Safe-mode launches checkpoint
+// "SAFE_MODE" so a crash there proves the hooks are not involved.
 // v1.2.0: RUIN 0.5.23/0.5.4 analysis applied (see docs/RUIN.md): generic
 // pending-record confirmation for call start / camera on / call end,
 // experimental My-Themes registration via the captured OwnedThemeProduct
@@ -33,8 +52,10 @@
 #import <objc/runtime.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <unistd.h>
 
-#define K2_VERSION @"1.2.0"
+#define K2_VERSION @"1.2.1"
 
 // ================= prefs / log / hits =================
 static BOOL K2B(NSString *key, BOOL def){
@@ -54,7 +75,9 @@ static NSString *K2LogDir(void){
     static NSString *dir; static dispatch_once_t o;
     dispatch_once(&o,^{
         NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        dir=[docs stringByAppendingPathComponent:@"LINEMod"];
+        // No ARC in this build: a static must own (+1) what it points at,
+        // otherwise it dangles once the autorelease pool drains.
+        dir=[[docs stringByAppendingPathComponent:@"LINEMod"] copy];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     });
     return dir;
@@ -86,22 +109,58 @@ static void K2Log(NSString *fmt, ...){
         else{[line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];}
     }@catch(__unused id e){}
 }
+// v1.2.1: per-hook checkpoint file. Written synchronously (fflush+fsync)
+// immediately BEFORE each hook install, so if the process dies during an
+// install the file still names that hook on the next launch.
+static NSString *K2LastHookPath(void){ return [K2LogDir() stringByAppendingPathComponent:@"last_hook.txt"]; }
+static void K2Checkpoint(NSString *name){
+    @try{
+        FILE *f=fopen([K2LastHookPath() UTF8String],"w");
+        if(f){ fprintf(f,"%s\n",[name UTF8String]); fflush(f); fsync(fileno(f)); fclose(f); }
+    }@catch(__unused id e){}
+}
+static NSString *K2ReadCheckpoint(void){
+    @try{
+        NSString *s=[NSString stringWithContentsOfFile:K2LastHookPath() encoding:NSUTF8StringEncoding error:nil];
+        return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }@catch(__unused id e){ return nil; }
+}
 static NSMutableDictionary<NSString*,NSNumber*> *K2Hits(void){
     static NSMutableDictionary *d; static dispatch_once_t o;
-    dispatch_once(&o,^{ d=[NSMutableDictionary dictionary]; });
+    // +1 owned: [NSMutableDictionary dictionary] is autoreleased and this
+    // build has no ARC, so storing it in a static left a dangling pointer
+    // (the 2026-12-09 .ips crashes in K2HitSummary).
+    dispatch_once(&o,^{ d=[[NSMutableDictionary alloc] init]; });
     return d;
 }
 static void K2Hit(NSString *name){
-    @synchronized(K2Hits()){ K2Hits()[name]=@([K2Hits()[name] integerValue]+1); }
+    if(![name isKindOfClass:[NSString class]] || name.length==0) return;
+    @try{
+        @synchronized(K2Hits()){
+            id cur=K2Hits()[name];
+            NSInteger n=[cur isKindOfClass:[NSNumber class]]? [cur integerValue] : 0;
+            K2Hits()[name]=@(n+1);
+        }
+    }@catch(__unused id e){}
 }
+// Must never crash: called from the settings viewDidLoad and init timers.
 static NSString *K2HitSummary(void){
-    @synchronized(K2Hits()){
-        if(K2Hits().count==0) return @"(no hits yet)";
-        NSMutableArray *parts=[NSMutableArray array];
-        for(NSString *k in [K2Hits().allKeys sortedArrayUsingSelector:@selector(compare:)])
-            [parts addObject:[NSString stringWithFormat:@"%@=%@",k,K2Hits()[k]]];
-        return [parts componentsJoinedByString:@", "];
-    }
+    @try{
+        @synchronized(K2Hits()){
+            NSDictionary *snap=[[K2Hits() copy] autorelease];
+            if(![snap isKindOfClass:[NSDictionary class]] || snap.count==0) return @"(no hits yet)";
+            NSMutableArray *keys=[NSMutableArray array];
+            for(id k in snap.allKeys) if([k isKindOfClass:[NSString class]]) [keys addObject:k];
+            [keys sortUsingSelector:@selector(compare:)];
+            NSMutableArray *parts=[NSMutableArray array];
+            for(NSString *k in keys){
+                id v=snap[k];
+                [parts addObject:[NSString stringWithFormat:@"%@=%@",k,
+                    [v isKindOfClass:[NSNumber class]]? v : @"?"]];
+            }
+            return parts.count? [parts componentsJoinedByString:@", "] : @"(no hits yet)";
+        }
+    }@catch(__unused id e){ return @"(hit summary unavailable)"; }
 }
 static BOOL K2Swizzle(Class cls, SEL a, SEL b){
     if(!cls) return NO;
@@ -709,7 +768,7 @@ static void K2HookReadUpTo(void){
 // readers, and skip the original call for destroy ops when blockUnsend is ON.
 static NSMutableDictionary<NSString*,NSValue*> *K2OrigIMPs(void){
     static NSMutableDictionary *d; static dispatch_once_t o;
-    dispatch_once(&o,^{ d=[NSMutableDictionary dictionary]; });
+    dispatch_once(&o,^{ d=[[NSMutableDictionary alloc] init]; }); // +1 owned (no ARC)
     return d;
 }
 static id K2Probe(id obj, NSArray<NSString*> *keys){
@@ -829,7 +888,7 @@ static void K2HookByPattern(NSArray<NSString*> *selSubs, NSArray<NSString*> *cls
 // ================= View-level features =================
 static NSHashTable *K2SendButtons(void){
     static NSHashTable *t; static dispatch_once_t o;
-    dispatch_once(&o,^{ t=[NSHashTable weakObjectsHashTable]; });
+    dispatch_once(&o,^{ t=[[NSHashTable weakObjectsHashTable] retain]; }); // +1 owned (no ARC)
     return t;
 }
 static BOOL K2ConfirmPass=NO;
@@ -1216,18 +1275,23 @@ static IMP K2PendOrig=NULL;
 static NSInteger K2PendArity=0;
 static BOOL K2PendBoolArg=NO, K2PendBoolVal=NO, K2ConfirmBusy=NO;
 static void K2ConfirmClear(void){
+    // Pending refs are retained on store (no ARC); release them here.
+    [K2PendTarget release]; [K2PendA0 release]; [K2PendA1 release];
     K2PendTarget=nil; K2PendA0=nil; K2PendA1=nil; K2PendSel=NULL; K2PendOrig=NULL; K2ConfirmBusy=NO;
 }
 static void K2ConfirmDispatch(void){
-    id t=K2PendTarget; SEL s=K2PendSel; IMP o=K2PendOrig;
-    id a0=K2PendA0, a1=K2PendA1; NSInteger ar=K2PendArity; BOOL ba=K2PendBoolArg, bv=K2PendBoolVal;
+    // Retain locals before Clear releases the pending refs (no ARC).
+    id t=[K2PendTarget retain]; SEL s=K2PendSel; IMP o=K2PendOrig;
+    id a0=[K2PendA0 retain], a1=[K2PendA1 retain]; NSInteger ar=K2PendArity; BOOL ba=K2PendBoolArg, bv=K2PendBoolVal;
     K2ConfirmClear();
-    if(!t || !o) return;
-    @try{
-        if(ar==0) ((void(*)(id,SEL))o)(t,s);
-        else if(ar==1){ if(ba) ((void(*)(id,SEL,BOOL))o)(t,s,bv); else ((void(*)(id,SEL,id))o)(t,s,a0); }
-        else ((void(*)(id,SEL,id,id))o)(t,s,a0,a1);
-    }@catch(__unused id e){ K2Log(@"confirm: re-dispatch threw"); }
+    if(t && o){
+        @try{
+            if(ar==0) ((void(*)(id,SEL))o)(t,s);
+            else if(ar==1){ if(ba) ((void(*)(id,SEL,BOOL))o)(t,s,bv); else ((void(*)(id,SEL,id))o)(t,s,a0); }
+            else ((void(*)(id,SEL,id,id))o)(t,s,a0,a1);
+        }@catch(__unused id e){ K2Log(@"confirm: re-dispatch threw"); }
+    }
+    [t release]; [a0 release]; [a1 release];
 }
 static void K2ConfirmCallOrig(IMP orig, id self, SEL _cmd, NSInteger arity, id a0, id a1, BOOL boolArg, BOOL boolVal){
     if(!orig) return;
@@ -1245,7 +1309,7 @@ static void K2ConfirmHandle(id self, SEL _cmd, NSInteger arity, id a0, id a1, BO
     if(!gate || !orig){ K2ConfirmCallOrig(orig, self, _cmd, arity, a0, a1, boolArg, boolVal); return; }
     @synchronized([K2Helper class]){
         if(K2ConfirmBusy){ K2Log(@"confirm %@: dropped (another confirmation pending) %@", cat, key); K2Hit(@"confirm.drop"); return; }
-        K2ConfirmBusy=YES; K2PendTarget=self; K2PendSel=_cmd; K2PendA0=a0; K2PendA1=a1;
+        K2ConfirmBusy=YES; K2PendTarget=[self retain]; K2PendSel=_cmd; K2PendA0=[a0 retain]; K2PendA1=[a1 retain];
         K2PendOrig=orig; K2PendArity=arity; K2PendBoolArg=boolArg; K2PendBoolVal=boolVal;
     }
     K2Hit([NSString stringWithFormat:@"confirm.%@.shown", cat]);
@@ -1376,7 +1440,7 @@ static NSManagedObjectContext *K2ThemeCtx=nil;
 static void K2CaptureThemeContext(id obj, NSString *src, int depth){
     if(!obj || depth>2 || K2ThemeCtx) return;
     if([obj isKindOfClass:[NSManagedObjectContext class]]){
-        K2ThemeCtx=(NSManagedObjectContext*)obj;
+        K2ThemeCtx=[(NSManagedObjectContext*)obj retain]; // owned (no ARC)
         K2Log(@"theme: captured NSManagedObjectContext via %@", src);
         K2Hit(@"theme.ctxcapture");
         return;
@@ -1618,6 +1682,8 @@ static void K2DiscoveryLog120(void){
 //     infrastructure swizzles (skipped entirely in safe mode).
 //  stage 2 (+2 s): per-feature hook installs, each individually @try-guarded
 //     and reach-logged, so the log shows exactly how far startup got.
+//     v1.2.1: installs are dispersed 0.25 s apart and each writes its name
+//     to Documents/LINEMod/last_hook.txt (fsync) before running.
 //  stage 3 (+15 s, and only if a root VC exists): clear the launch marker.
 //     If the process dies before stage 3, the marker survives; 2 unstable
 //     launches in a row put the next launch into safe mode (settings UI
@@ -1632,21 +1698,41 @@ static void K2InstallInfra(void){
     K2Log(@"stage1: infrastructure swizzles done");
 }
 static void K2InstallFeatureHooks(void){
-    @try{ K2Log(@"stage2: installing hook: premium getters"); K2HookPremiumGetters(); }@catch(__unused id e){ K2Log(@"stage2: premium hook error"); }
-    @try{ K2Log(@"stage2: installing hook: readUpTo gate"); K2HookReadUpTo(); }@catch(__unused id e){ K2Log(@"stage2: readUpTo hook error"); }
-    @try{ K2Log(@"stage2: installing hook: read-hide pattern"); K2HookByPattern(@[@"markAsRead"], @[@"messaging",@"chat"], @"read-hide", @"hideReadReceipt"); }@catch(__unused id e){ K2Log(@"stage2: read hook error"); }
-    @try{ K2Log(@"stage2: installing hook: operation observer"); K2HookOperationObserver(); }@catch(__unused id e){ K2Log(@"stage2: op observer error"); }
-    @try{ K2Log(@"stage2: installing hook: unsend-block pattern"); K2HookByPattern(@[@"unsendMessage",@"destroyMessage"], @[@"messaging",@"operation",@"service"], @"unsend-block", @"blockUnsend"); }@catch(__unused id e){ K2Log(@"stage2: unsend hook error"); }
-    @try{ K2Log(@"stage2: installing hook: secondary device"); K2HookSecondary(); }@catch(__unused id e){ K2Log(@"stage2: secondary hook error"); }
-    @try{ K2Log(@"stage2: installing hook: age verification"); K2HookAge(); }@catch(__unused id e){ K2Log(@"stage2: age hook error"); }
-    @try{ K2Log(@"stage2: installing hook: custom font"); K2InstallFont(); }@catch(__unused id e){ K2Log(@"stage2: font install error"); }
-    @try{ K2Log(@"stage2: installing hook: confirmations (call/camera/end)"); K2HookConfirmations(); }@catch(__unused id e){ K2Log(@"stage2: confirmations hook error"); }
-    @try{ K2Log(@"stage2: installing hook: mute send"); K2HookMuteSend(); }@catch(__unused id e){ K2Log(@"stage2: mute hook error"); }
-    @try{ K2Log(@"stage2: installing hook: theme apply observe"); K2HookThemeObserve(); }@catch(__unused id e){ K2Log(@"stage2: theme observe error"); }
-    @try{ K2Log(@"stage2: installing hook: login observe"); K2HookLoginObserve(); }@catch(__unused id e){ K2Log(@"stage2: login observe error"); }
-    @try{ K2Log(@"stage2: discovery log"); K2DiscoveryLog(); }@catch(__unused id e){ K2Log(@"stage2: discovery error"); }
-    @try{ K2Log(@"stage2: discovery log (v1.2.0 targets)"); K2DiscoveryLog120(); }@catch(__unused id e){ K2Log(@"stage2: discovery120 error"); }
-    K2Log(@"stage2: deferred hooks done; hits: %@", K2HitSummary());
+    // v1.2.1: dispersed installs (0.25 s apart on the main queue) with a
+    // synchronous checkpoint (Documents/LINEMod/last_hook.txt) written
+    // before each hook, so a crash during stage 2 names the exact hook.
+    static NSArray *steps=nil;
+    if(!steps) steps=[@[
+        @[@"premium getters", ^{ K2HookPremiumGetters(); }],
+        @[@"readUpTo gate", ^{ K2HookReadUpTo(); }],
+        @[@"read-hide pattern", ^{ K2HookByPattern(@[@"markAsRead"], @[@"messaging",@"chat"], @"read-hide", @"hideReadReceipt"); }],
+        @[@"operation observer", ^{ K2HookOperationObserver(); }],
+        @[@"unsend-block pattern", ^{ K2HookByPattern(@[@"unsendMessage",@"destroyMessage"], @[@"messaging",@"operation",@"service"], @"unsend-block", @"blockUnsend"); }],
+        @[@"secondary device", ^{ K2HookSecondary(); }],
+        @[@"age verification", ^{ K2HookAge(); }],
+        @[@"custom font", ^{ K2InstallFont(); }],
+        @[@"confirmations (call/camera/end)", ^{ K2HookConfirmations(); }],
+        @[@"mute send", ^{ K2HookMuteSend(); }],
+        @[@"theme apply observe", ^{ K2HookThemeObserve(); }],
+        @[@"login observe", ^{ K2HookLoginObserve(); }],
+        @[@"discovery log", ^{ K2DiscoveryLog(); }],
+        @[@"discovery log (v1.2.0 targets)", ^{ K2DiscoveryLog120(); }],
+    ] retain];
+    K2Log(@"stage2: installing %lu feature hooks (dispersed 0.25s apart, checkpointed)", (unsigned long)steps.count);
+    for(NSUInteger i=0;i<steps.count;i++){
+        NSString *name=steps[i][0];
+        void (^body)(void)=steps[i][1];
+        BOOL last=(i==steps.count-1);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(i*0.25*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            K2Checkpoint(name);
+            @try{ K2Log(@"stage2: installing hook: %@", name); body(); }
+            @catch(__unused id e){ K2Log(@"stage2: %@ hook error", name); }
+            if(last){
+                K2Checkpoint(@"ALL_DONE");
+                K2Log(@"stage2: deferred hooks done; hits: %@", K2HitSummary());
+            }
+        });
+    }
 }
 __attribute__((constructor)) static void K2Init(void){
     @autoreleasepool{
@@ -1662,6 +1748,11 @@ __attribute__((constructor)) static void K2Init(void){
         K2SafeMode=(streak>=2) || forceSafe;
         st[@"inProgress"]=@YES; st[@"streak"]=@(streak); K2StateSave(st);
         K2Log(@"==== LINE Mod (K2ge3Air-Repro) v%@ launch (LINE %@) safeMode=%d unstableStreak=%ld ====", K2_VERSION, [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"], K2SafeMode, (long)streak);
+        // v1.2.1: report where the previous launch got to, then reset the
+        // checkpoint so this launch's progress is tracked from stage 0.
+        NSString *prevHook=K2ReadCheckpoint();
+        K2Log(@"previous launch last_hook checkpoint: %@", prevHook.length? prevHook : @"(none)");
+        K2Checkpoint(K2SafeMode? @"SAFE_MODE" : @"stage0");
         if(K2SafeMode) K2Log(@"SAFE MODE: all hooks will be skipped this launch (settings UI only). A stable launch resets this.");
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note){
             [[K2Helper shared] installButton];
@@ -1669,7 +1760,9 @@ __attribute__((constructor)) static void K2Init(void){
             dispatch_once(&once, ^{
                 K2Log(@"stage1: main UI reached (DidBecomeActive)");
                 if(!K2SafeMode){
+                    K2Checkpoint(@"stage1-infra");
                     K2InstallInfra();
+                    K2Checkpoint(@"stage1-done");
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ K2InstallFeatureHooks(); });
                 } else {
                     K2Log(@"stage1: safe mode — infra and feature hooks skipped");
