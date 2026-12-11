@@ -1,4 +1,12 @@
-// K2ge3Air-Repro v1.2.1 — clean-room reimplementation (no original code).
+// K2ge3Air-Repro v1.3.0 — clean-room reimplementation (no original code).
+// v1.3.0: RUIN features not yet ported, all exploratory and default OFF
+// (settings search is always on, own-UI only): read-up-to-this-message
+// from the long-press menu (explicit tap only; the message/room/receiver
+// must all be verified at runtime or nothing is called), profile-image
+// save from image viewers, Flex JSON copy (developer), chat input capped
+// at 3 lines, local notification on observed incoming messages, and
+// seasonal chat effects as discovery logging only (the period-window
+// rewrite still needs LINE's Thrift request context — not faked).
 // v1.2.1 (crash fix + isolation instrumentation, no new features): the
 // 2026-12-09 .ips files (5 crashes) all point at K2HitSummary —
 // doesNotRecognizeSelector (SIGABRT) and objc_msgSend bad access. Root
@@ -49,13 +57,15 @@
 #import <ImageIO/ImageIO.h>
 #import <CoreText/CoreText.h>
 #import <CoreData/CoreData.h>
+#import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
 
-#define K2_VERSION @"1.2.1"
+#define K2_VERSION @"1.3.0"
 
 // ================= prefs / log / hits =================
 static BOOL K2B(NSString *key, BOOL def){
@@ -454,10 +464,13 @@ static void K2ThemeRegisterDownloaded(NSArray<NSDictionary*> *jobs, void (^done)
 }
 @end
 
-@interface K2SettingsVC: UIViewController <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate>
+@interface K2SettingsVC: UIViewController <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate, UISearchBarDelegate>
 @property(nonatomic,strong) UITableView *table;
 @property(nonatomic,strong) NSArray<NSArray<NSDictionary*>*> *sections;
 @property(nonatomic,strong) NSArray<NSString*> *titles;
+@property(nonatomic,copy) NSString *k2Query;
+- (NSArray<NSArray<NSDictionary*>*>*)k2VisibleSections;
+- (NSArray<NSString*>*)k2VisibleTitles;
 @end
 @implementation K2SettingsVC
 - (void)viewDidLoad{
@@ -465,7 +478,7 @@ static void K2ThemeRegisterDownloaded(NSArray<NSDictionary*> *jobs, void (^done)
 self.title=@"K2ge3Air 再現版";
 self.view.backgroundColor=[UIColor systemBackgroundColor];
 self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(k2_close)];
-self.titles=@[@"K2ge3Air 機能",@"LYPプレミアム (クライアント側)",@"タブ管理"];
+self.titles=@[@"K2ge3Air 機能",@"RUIN未移植 (v1.3.0・探索型/既定OFF)",@"LYPプレミアム (クライアント側)",@"タブ管理"];
 self.sections=@[
 @[
 @{@"t":@"既読を隠す (RUIN方式: readUpTo遮断)",@"k":@"hideReadReceipt",@"d":@YES},
@@ -489,6 +502,14 @@ self.sections=@[
 @{@"t":@"テーマDL・管理 (RUIN方式)",@"act":@"themes"},
 @{@"t":@"MID検索・コピー",@"act":@"mid"},
 @{@"t":@"次回起動をセーフモードにする",@"k":@"forceSafeNext",@"d":@NO},
+],
+@[
+@{@"t":@"このメッセージまで既読 (長押しメニュー・探索型)",@"k":@"readUpToHere",@"d":@NO},
+@{@"t":@"プロフィール画像を保存 (ビューア・探索型)",@"k":@"profileImageSave",@"d":@NO},
+@{@"t":@"Flex JSONコピー (開発者向け・探索型)",@"k":@"flexJSONCopy",@"d":@NO},
+@{@"t":@"入力欄の拡張は最大3行まで (探索型)",@"k":@"inputMax3Lines",@"d":@NO},
+@{@"t":@"新着メッセージのローカル通知 (起動中のみ・探索型)",@"k":@"localNotify",@"d":@NO},
+@{@"t":@"季節・トークエフェクト調査ログ (期間解除は未成立)",@"k":@"seasonalDiscovery",@"d":@NO},
 ],
 @[
 @{@"t":@"LYPプレミアム 一括ON",@"k":@"lypMaster",@"d":@YES},
@@ -522,6 +543,13 @@ self.table.estimatedRowHeight=56;
 [self.table registerClass:[K2Cell class] forCellReuseIdentifier:@"c"];
 self.table.dataSource=self; self.table.delegate=self;
 [self.view addSubview:self.table];
+// v1.3.0: settings search (own UI only, always available). Filters rows by
+// title across all sections; empty query shows everything.
+UISearchBar *sb=[[UISearchBar alloc] initWithFrame:CGRectMake(0,0,self.view.bounds.size.width,52)];
+sb.placeholder=@"設定を検索";
+sb.delegate=self; sb.autocapitalizationType=UITextAutocapitalizationTypeNone; sb.autocorrectionType=UITextAutocorrectionTypeNo;
+sb.searchBarStyle=UISearchBarStyleMinimal;
+self.table.tableHeaderView=sb;
 UILabel *foot=[[UILabel alloc] initWithFrame:CGRectMake(16,8,UIScreen.mainScreen.bounds.size.width-32,190)];
 foot.numberOfLines=0; foot.font=[UIFont systemFontOfSize:12]; foot.textColor=[UIColor secondaryLabelColor];
 foot.text=[NSString stringWithFormat:@"K2ge3Air 再現版 v%@ / 無料・ライセンス不要\n%@LYP: クライアント側の会員判定を解放します。ダウンロード/バックアップ/アップロード等はサーバー側で検証される場合があり、その場合は動作しません (実機未確認)。\nフック ヒット数: %@\nログ: ファイル App → LINE → LINEMod/k2ge3air.log\n一部設定はアプリ再起動後に反映されます。", K2_VERSION, K2SafeMode?@"【セーフモード中: 全フックOFFで起動しています】\n":@"", K2HitSummary()];
@@ -529,12 +557,39 @@ UIView *fv=[[UIView alloc] initWithFrame:CGRectMake(0,0,UIScreen.mainScreen.boun
 [fv addSubview:foot]; self.table.tableFooterView=fv;
 }
 - (void)k2_close{ [self dismissViewControllerAnimated:YES completion:nil];}
-- (NSInteger)numberOfSectionsInTableView:(UITableView*)tv{ return (NSInteger)self.sections.count;}
-- (NSString*)tableView:(UITableView*)tv titleForHeaderInSection:(NSInteger)s{ return self.titles[(NSUInteger)s];}
-- (NSInteger)tableView:(UITableView*)tv numberOfRowsInSection:(NSInteger)s{ return (NSInteger)self.sections[(NSUInteger)s].count;}
+- (NSArray<NSArray<NSDictionary*>*>*)k2VisibleSections{
+NSString *q=[self.k2Query stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+if(q.length==0) return self.sections;
+NSMutableArray *out=[NSMutableArray array];
+for(NSArray<NSDictionary*> *sec in self.sections){
+NSMutableArray *rows=[NSMutableArray array];
+for(NSDictionary *r in sec){ if([r[@"t"] localizedCaseInsensitiveContainsString:q]) [rows addObject:r]; }
+if(rows.count) [out addObject:rows];
+}
+return out;
+}
+- (NSArray<NSString*>*)k2VisibleTitles{
+NSString *q=[self.k2Query stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+if(q.length==0) return self.titles;
+NSMutableArray *out=[NSMutableArray array];
+for(NSUInteger i=0;i<self.sections.count;i++){
+BOOL any=NO;
+for(NSDictionary *r in self.sections[i]){ if([r[@"t"] localizedCaseInsensitiveContainsString:q]){ any=YES; break; } }
+if(any) [out addObject:self.titles[i]];
+}
+return out;
+}
+- (void)searchBar:(UISearchBar*)sb textDidChange:(NSString*)text{
+self.k2Query=text;
+[self.table reloadData];
+}
+- (void)searchBarSearchButtonClicked:(UISearchBar*)sb{ [sb resignFirstResponder]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView*)tv{ return (NSInteger)[self k2VisibleSections].count;}
+- (NSString*)tableView:(UITableView*)tv titleForHeaderInSection:(NSInteger)s{ return [self k2VisibleTitles][(NSUInteger)s];}
+- (NSInteger)tableView:(UITableView*)tv numberOfRowsInSection:(NSInteger)s{ return (NSInteger)[self k2VisibleSections][(NSUInteger)s].count;}
 - (UITableViewCell*)tableView:(UITableView*)tv cellForRowAtIndexPath:(NSIndexPath*)ip{
 K2Cell *c=[tv dequeueReusableCellWithIdentifier:@"c" forIndexPath:ip];
-NSDictionary *r=self.sections[(NSUInteger)ip.section][(NSUInteger)ip.row];
+NSDictionary *r=[self k2VisibleSections][(NSUInteger)ip.section][(NSUInteger)ip.row];
 // Full configuration in every branch (prepareForReuse already cleared all
 // of these; nothing is left at whatever a previous row set).
 c.textLabel.text=r[@"t"]; c.textLabel.numberOfLines=0;
@@ -542,7 +597,11 @@ c.detailTextLabel.text=nil;
 c.accessoryView=nil; c.accessoryType=UITableViewCellAccessoryNone;
 if(r[@"k"]){
 c.selectionStyle=UITableViewCellSelectionStyleNone;
-UISwitch *sw=[UISwitch new]; sw.tag=ip.section*100+ip.row; sw.on=K2B(r[@"k"],[r[@"d"] boolValue]);
+UISwitch *sw=[UISwitch new]; sw.on=K2B(r[@"k"],[r[@"d"] boolValue]);
+// Row identity travels with the switch (search filtering reorders rows, so
+// a section/row tag would point at the wrong setting). Associated objects
+// retain under MRC, so no dangling reference.
+objc_setAssociatedObject(sw,@"k2key",r[@"k"],OBJC_ASSOCIATION_COPY_NONATOMIC);
 [sw addTarget:self action:@selector(k2_toggle:) forControlEvents:UIControlEventValueChanged];
 c.accessoryView=sw;
 } else if(r[@"intk"]){
@@ -556,13 +615,14 @@ c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
 return c;
 }
 - (void)k2_toggle:(UISwitch*)sw{
-NSDictionary *r=self.sections[(NSUInteger)(sw.tag/100)][(NSUInteger)(sw.tag%100)];
-K2S(r[@"k"], sw.on); [[NSUserDefaults standardUserDefaults] synchronize];
-K2Log(@"setting %@ = %d", r[@"k"], sw.on);
+NSString *key=objc_getAssociatedObject(sw,@"k2key");
+if(![key isKindOfClass:[NSString class]] || key.length==0) return;
+K2S(key, sw.on); [[NSUserDefaults standardUserDefaults] synchronize];
+K2Log(@"setting %@ = %d (some features apply after relaunch)", key, sw.on);
 }
 - (void)tableView:(UITableView*)tv didSelectRowAtIndexPath:(NSIndexPath*)ip{
 [tv deselectRowAtIndexPath:ip animated:YES];
-NSDictionary *r=self.sections[(NSUInteger)ip.section][(NSUInteger)ip.row];
+NSDictionary *r=[self k2VisibleSections][(NSUInteger)ip.section][(NSUInteger)ip.row];
 if(r[@"intk"]){
 UIAlertController *ac=[UIAlertController alertControllerWithTitle:r[@"t"] message:@"グループの総人数 (自分を含む) がこの人数以上のときだけ送信確認を出します。0で全グループ対象。" preferredStyle:UIAlertControllerStyleAlert];
 [ac addTextFieldWithConfigurationHandler:^(UITextField *tf){ tf.keyboardType=UIKeyboardTypeNumberPad; tf.text=[NSString stringWithFormat:@"%ld",(long)K2I(r[@"intk"],0)];}];
@@ -738,8 +798,19 @@ return [self k2_boolForKey:k];
 // ================= Read gate (RUIN core selector) =================
 // RUIN gates read receipts at -readUpToMessage:inRoom:completion:
 // (evidenced in both RUIN and the LINE 26.19.0 binary).
+// v1.3.0: explicit "read up to here" taps set this so the gate below lets
+// exactly that one call through to the original implementation.
+static BOOL K2ManualReadPass=NO;
+static NSMutableDictionary<NSString*,NSValue*> *K2OrigIMPs(void); // defined below
 static void K2ReadUpToBlocked(id self, SEL _cmd, id msg, id room, id completion){
-    (void)msg;(void)room;(void)completion;
+    if(K2ManualReadPass){
+        NSString *key=[NSString stringWithFormat:@"%@|readUpToMessage:inRoom:completion:", NSStringFromClass([self class])];
+        NSValue *v=K2OrigIMPs()[key]; IMP orig=v? (IMP)[v pointerValue] : NULL;
+        K2Hit(@"read.manual.pass");
+        K2Log(@"read gate: manual read-up-to passed through on %@", NSStringFromClass([self class]));
+        if(orig) ((void(*)(id,SEL,id,id,id))orig)(self,_cmd,msg,room,completion);
+        return;
+    }
     K2Hit(@"read.block");
     if([K2Hits()[@"read.block"] integerValue]<=20) K2Log(@"read blocked %@.readUpToMessage (hit %@)", NSStringFromClass([self class]), K2Hits()[@"read.block"]);
 }
@@ -754,6 +825,8 @@ static void K2HookReadUpTo(void){
         if(!m) continue;
         char *rt=method_copyReturnType(m); BOOL voidRet=(rt&&rt[0]=='v'); if(rt) free(rt);
         if(!voidRet || method_getNumberOfArguments(m)!=5) { K2Log(@"readUpTo found on %@ but signature mismatch (skip)", NSStringFromClass(classes[i])); continue; }
+        NSString *key=[NSString stringWithFormat:@"%@|readUpToMessage:inRoom:completion:", NSStringFromClass(classes[i])];
+        if(!K2OrigIMPs()[key]) K2OrigIMPs()[key]=[NSValue valueWithPointer:(void*)method_getImplementation(m)];
         method_setImplementation(m,(IMP)K2ReadUpToBlocked); hooked++;
         K2Log(@"readUpTo hook installed on %@", NSStringFromClass(classes[i]));
     }
@@ -781,6 +854,50 @@ static NSString *K2ProbeString(id obj, NSArray<NSString*> *keys){
     if([v isKindOfClass:[NSNumber class]]) return [v stringValue];
     return nil;
 }
+// v1.3.0 local notification (exploratory, default OFF): only for observed
+// operations that carry a non-empty text body, a valid sender MID and a
+// message id, are not read/destroy ops, and are not marked as own. The
+// notification body is generic (no message content is copied into it).
+// Deduped by message id and rate-limited, so history sync cannot spam.
+static NSMutableSet<NSString*> *K2NotifiedIDs(void){
+    static NSMutableSet *s; static dispatch_once_t o;
+    dispatch_once(&o,^{ s=[[NSMutableSet alloc] init]; }); // +1 owned (no ARC)
+    return s;
+}
+static void K2MaybeLocalNotify(id arg, NSInteger type){
+    if(K2SafeMode || !K2B(@"localNotify", NO)) return;
+    if(type==55 || type==64 || type==65) return;
+    if([UIApplication sharedApplication].applicationState!=UIApplicationStateActive) return;
+    @try{
+        for(NSString *k in @[@"isMine",@"isOwn",@"fromMe",@"isSelf"]){
+            @try{ id v=[arg valueForKey:k]; if([v respondsToSelector:@selector(boolValue)] && [v boolValue]) return; }@catch(__unused id e){}
+        }
+        NSString *text=K2ProbeString(arg,@[@"text",@"body",@"messageText",@"content"]);
+        NSString *sender=K2ProbeString(arg,@[@"senderMID",@"fromMID",@"sender",@"from"]);
+        NSString *msgID=K2ProbeString(arg,@[@"messageID",@"messageId",@"id"]);
+        if(text.length==0 || !K2IsMID(sender) || msgID.length==0) return;
+        static NSTimeInterval last=0;
+        NSTimeInterval now=[[NSDate date] timeIntervalSince1970];
+        @synchronized(K2NotifiedIDs()){
+            if([K2NotifiedIDs() containsObject:msgID]) return;
+            if(now-last<5) return;
+            last=now;
+            if(K2NotifiedIDs().count>500) [K2NotifiedIDs() removeAllObjects];
+            [K2NotifiedIDs() addObject:[[msgID copy] autorelease]];
+        }
+        K2Hit(@"notify.local");
+        K2Log(@"local notify: op type=%ld sender=%@ msg=%@ (body not logged)", (long)type, sender, msgID);
+        UNMutableNotificationContent *content=[[UNMutableNotificationContent alloc] init];
+        content.title=@"LINE";
+        content.body=@"新しいメッセージがあります";
+        content.sound=[UNNotificationSound defaultSound];
+        UNNotificationRequest *req=[UNNotificationRequest requestWithIdentifier:[@"k2-" stringByAppendingString:msgID] content:content trigger:nil];
+        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req withCompletionHandler:^(NSError *err){
+            if(err) K2Log(@"local notify failed: %@", err);
+        }];
+        [content release];
+    }@catch(__unused id e){}
+}
 static void K2AnalyzeOperation(id arg, BOOL *isDestroy){
     *isDestroy=NO;
     if(!arg) return;
@@ -799,6 +916,7 @@ static void K2AnalyzeOperation(id arg, BOOL *isDestroy){
             K2ProbeString(arg,@[@"param2",@"mid",@"messageID",@"messageId"]),
             K2ProbeString(arg,@[@"param3",@"messageID",@"messageId"]));
     }
+    K2MaybeLocalNotify(arg, type);
     if(type==55 && K2B(@"recordReadUsers", YES)){
         NSString *chat=K2ProbeString(arg,@[@"param1",@"chatMID",@"chatId"]);
         NSString *reader=K2ProbeString(arg,@[@"param2",@"mid",@"readerMID"]);
@@ -827,7 +945,13 @@ static void K2OpWrap(id self, SEL _cmd, id arg){
     if(orig) ((void(*)(id,SEL,id))orig)(self,_cmd,arg);
 }
 static void K2HookOperationObserver(void){
-    if(!K2B(@"blockUnsend", YES) && !K2B(@"recordReadUsers", YES)){ K2Log(@"op observer OFF, skip"); return; }
+    if(!K2B(@"blockUnsend", YES) && !K2B(@"recordReadUsers", YES) && !K2B(@"localNotify", NO)){ K2Log(@"op observer OFF, skip"); return; }
+    if(K2B(@"localNotify", NO)){
+        // Authorization is requested here (stage 2, feature ON), never at launch.
+        [[UNUserNotificationCenter currentNotificationCenter] requestAuthorizationWithOptions:(UNAuthorizationOptionAlert|UNAuthorizationOptionSound) completionHandler:^(BOOL granted, NSError *err){
+            K2Log(@"local notify authorization granted=%d err=%@", granted, err);
+        }];
+    }
     int n=objc_getClassList(NULL,0); if(n<=0) return;
     Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int wrapped=0;
@@ -914,6 +1038,45 @@ static void K2AttachGIFButton(UIView *menu){
     [menu addSubview:b];
     K2Log(@"GIF button attached to %@", NSStringFromClass([menu class]));
 }
+// v1.3.0 menu buttons (each only when its default-OFF toggle is ON).
+static void K2AttachMenuButton(UIView *menu, NSInteger tag, NSString *title, SEL action, CGFloat x, CGFloat w){
+    if([menu viewWithTag:tag]) return;
+    UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
+    b.tag=tag; b.frame=CGRectMake(x,4,w,30);
+    b.backgroundColor=[UIColor colorWithRed:0.02 green:0.72 blue:0.32 alpha:0.92];
+    b.layer.cornerRadius=8; [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font=[UIFont boldSystemFontOfSize:12];
+    [b addTarget:[K2Helper shared] action:action forControlEvents:UIControlEventTouchUpInside];
+    [menu addSubview:b];
+    K2Log(@"menu button '%@' attached to %@", title, NSStringFromClass([menu class]));
+}
+static void K2AttachV130MenuButtons(UIView *menu){
+    CGFloat x=4;
+    if(K2B(@"readUpToHere", NO)){ K2AttachMenuButton(menu,987660,@"ここまで既読",@selector(k2_readUpToHereTap),x,96); x+=100; }
+    if(K2B(@"flexJSONCopy", NO)){ K2AttachMenuButton(menu,987661,@"Flex JSON",@selector(k2_flexCopyTap),x,84); x+=88; }
+    (void)x;
+}
+// v1.3.0 input cap: constrain UITextViews inside ChatInputBar to 3 lines.
+static void K2CapInputBar(UIView *bar){
+    if(!K2B(@"inputMax3Lines", NO)) return;
+    NSMutableArray *stack=[NSMutableArray arrayWithObject:bar];
+    while(stack.count){
+        UIView *v=stack.lastObject; [stack removeLastObject];
+        if([v isKindOfClass:[UITextView class]] && !objc_getAssociatedObject(v,@"k2cap3")){
+            UITextView *tv=(UITextView*)v;
+            CGFloat line=tv.font? tv.font.lineHeight : 20;
+            CGFloat cap=line*3 + tv.textContainerInset.top + tv.textContainerInset.bottom;
+            NSLayoutConstraint *c=[tv.heightAnchor constraintLessThanOrEqualToConstant:cap];
+            c.priority=999; // below required: never fight LINE's own layout to a crash
+            c.active=YES;
+            objc_setAssociatedObject(v,@"k2cap3",@YES,OBJC_ASSOCIATION_RETAIN);
+            K2Hit(@"input.cap3");
+            K2Log(@"input cap: %@ height <= %.1f (3 lines)", NSStringFromClass([v class]), cap);
+        }
+        for(UIView *s in v.subviews) [stack addObject:s];
+    }
+}
 @interface UIView (K2)
 - (void)k2_didMoveToWindow;
 @end
@@ -923,9 +1086,9 @@ static void K2AttachGIFButton(UIView *menu){
     if(K2SafeMode) return;
     NSString *cn=NSStringFromClass([self class]);
     // ChatInputBar: register the native send button (RUIN: sendButton ivar)
-    if([cn containsString:@"ChatInputBar"]) K2RegisterSendButton(self);
+    if([cn containsString:@"ChatInputBar"]){ K2RegisterSendButton(self); K2CapInputBar(self); }
     // Message context menu: attach GIF copy (RUIN: CalloutMenu integration)
-    if([cn containsString:@"CalloutMenu"] || [cn containsString:@"MessageContextMenu"]) K2AttachGIFButton(self);
+    if([cn containsString:@"CalloutMenu"] || [cn containsString:@"MessageContextMenu"]){ K2AttachGIFButton(self); K2AttachV130MenuButtons(self); }
     // Ad / recommendation / voice-input hiding
     BOOL hide=NO; NSString *why=nil;
     if(K2B(@"removeAds", YES) && ([cn containsString:@"Advertise"]||[cn hasPrefix:@"LAD"]||[cn containsString:@"AdView"]||[cn containsString:@"AdsView"]||[cn containsString:@"AdBanner"]||[cn containsString:@"BannerAd"]||[cn containsString:@"HomeBannerContainer"])){
@@ -1060,6 +1223,166 @@ static void K2SearchSticker(UIView *v, NSMutableArray<NSURL*> *out){
     if(!gif){ [self toast:@"GIF変換に失敗しました"]; return; }
     [[UIPasteboard generalPasteboard] setData:gif forPasteboardType:@"com.compuserve.gif"];
     K2Hit(@"gif.copy"); [self toast:@"GIFをコピーしました"];
+}
+@end
+
+// ================= v1.3.0 menu actions (exploratory) =================
+// Shared probing helpers. Everything is verified before use: if the
+// message / room / receiver (or Flex payload) cannot be identified with
+// confidence, we log what was found and call nothing.
+static UIViewController *K2FindChatVC(void){
+    UIViewController *top=[[K2Helper shared] topVC];
+    NSMutableArray *stack=[NSMutableArray array]; if(top) [stack addObject:top];
+    while(stack.count){
+        UIViewController *vc=stack.lastObject; [stack removeLastObject];
+        if([NSStringFromClass([vc class]) containsString:@"ChatViewController"]) return vc;
+        for(UIViewController *ch in vc.childViewControllers) [stack addObject:ch];
+        if(vc.presentedViewController) [stack addObject:vc.presentedViewController];
+    }
+    return nil;
+}
+static id K2ProbeChain(id obj, NSArray<NSString*> *keys, int depth){
+    if(!obj || depth<0) return nil;
+    for(NSString *k in keys){
+        @try{ id v=[obj valueForKey:k]; if(v) return v; }@catch(__unused id e){}
+    }
+    if(depth==0) return nil;
+    for(NSString *k in @[@"viewModel",@"model",@"message",@"messageModel",@"cellModel",@"item"]){
+        @try{ id v=[obj valueForKey:k]; if(v && v!=obj){ id r=K2ProbeChain(v,keys,depth-1); if(r) return r; } }@catch(__unused id e){}
+    }
+    return nil;
+}
+static BOOL K2LooksLikeMessage(id obj){
+    if(!obj || [obj isKindOfClass:[NSString class]] || [obj isKindOfClass:[NSNumber class]]) return NO;
+    NSString *cn=NSStringFromClass([obj class]);
+    if(![cn containsString:@"Message"] || [cn containsString:@"ViewModel"] || [cn containsString:@"Cell"] || [cn containsString:@"View"]) return NO;
+    id mid=K2ProbeChain(obj,@[@"messageID",@"messageId",@"id"],1);
+    return [mid isKindOfClass:[NSString class]] || [mid isKindOfClass:[NSNumber class]];
+}
+static id K2FindSelectedMessage(UIView *root, int depth){
+    if(!root || depth>24) return nil;
+    NSString *cn=NSStringFromClass([root class]);
+    BOOL cellLike=[root isKindOfClass:[UITableViewCell class]] || [root isKindOfClass:[UICollectionViewCell class]] || [cn containsString:@"MessageCell"];
+    if(cellLike){
+        id msg=K2ProbeChain(root,@[@"message",@"messageModel",@"model"],2);
+        if(K2LooksLikeMessage(msg)) return msg;
+        id vm=K2ProbeChain(root,@[@"viewModel"],1);
+        if(vm){ id m2=K2ProbeChain(vm,@[@"message",@"messageModel",@"model"],2); if(K2LooksLikeMessage(m2)) return m2; }
+    }
+    for(UIView *s in root.subviews){ id r=K2FindSelectedMessage(s,depth+1); if(r) return r; }
+    return nil;
+}
+static id K2FindReadReceiver(id seed, int depth){
+    if(!seed || depth<0) return nil;
+    SEL sel=NSSelectorFromString(@"readUpToMessage:inRoom:completion:");
+    @try{
+        if([seed respondsToSelector:sel]){
+            Method m=class_getInstanceMethod([seed class], sel);
+            char *rt=m? method_copyReturnType(m) : NULL;
+            BOOL ok=m && rt && rt[0]=='v' && method_getNumberOfArguments(m)==5;
+            if(rt) free(rt);
+            if(ok) return seed;
+            K2Log(@"read-up-to: %@ responds but signature mismatch", NSStringFromClass([seed class]));
+        }
+    }@catch(__unused id e){}
+    if(depth==0) return nil;
+    for(NSString *k in @[@"chatMarkAsReadController",@"markAsReadController",@"readController",@"chatViewModel",@"viewModel",@"interactor",@"presenter",@"service",@"chatService"]){
+        @try{ id v=[seed valueForKey:k]; if(v && v!=seed){ id r=K2FindReadReceiver(v,depth-1); if(r) return r; } }@catch(__unused id e){}
+    }
+    return nil;
+}
+static NSString *K2FlexJSONString(id v, int depth){
+    if(!v || depth<0) return nil;
+    if([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]){
+        if(![NSJSONSerialization isValidJSONObject:v]) return nil;
+        NSData *d=[NSJSONSerialization dataWithJSONObject:v options:NSJSONWritingPrettyPrinted error:nil];
+        return d? [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease] : nil;
+    }
+    if([v isKindOfClass:[NSData class]]){
+        id parsed=[NSJSONSerialization JSONObjectWithData:v options:0 error:nil];
+        return parsed? K2FlexJSONString(parsed,depth-1) : nil;
+    }
+    if([v isKindOfClass:[NSString class]]){
+        NSString *s=[(NSString*)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if([s hasPrefix:@"{"] || [s hasPrefix:@"["]){
+            id parsed=[NSJSONSerialization JSONObjectWithData:[s dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            if(parsed) return K2FlexJSONString(parsed,depth-1);
+        }
+        return nil;
+    }
+    if(depth==0) return nil;
+    for(NSString *k in @[@"flexMessage",@"flex",@"content",@"contents",@"json",@"jsonString",@"data",@"altText",@"model",@"viewModel",@"message",@"messageModel"]){
+        @try{ id x=[v valueForKey:k]; if(x && x!=v){ NSString *r=K2FlexJSONString(x,depth-1); if(r) return r; } }@catch(__unused id e){}
+    }
+    return nil;
+}
+static NSString *K2FindFlexJSON(UIView *root, int depth){
+    if(!root || depth>24) return nil;
+    NSString *cn=NSStringFromClass([root class]);
+    if([cn containsString:@"FlexMessage"]){
+        NSString *r=K2FlexJSONString(root,3);
+        if(r) return r;
+        K2Log(@"flex: %@ found but no JSON payload probed", cn);
+    }
+    for(UIView *s in root.subviews){ NSString *r=K2FindFlexJSON(s,depth+1); if(r) return r; }
+    return nil;
+}
+@implementation K2Helper (K2V130)
+- (void)k2_readUpToHereTap{
+    K2Hit(@"read.manual.tap");
+    @try{
+        UIViewController *chatVC=K2FindChatVC();
+        id chat=chatVC? K2Probe(chatVC,@[@"chat",@"room",@"chatRoom"]) : nil;
+        UIWindow *w=[self keyWindow];
+        id msg=w? K2FindSelectedMessage(w,0) : nil;
+        id receiver=chatVC? K2FindReadReceiver(chatVC,2) : nil;
+        K2Log(@"read-up-to probe: chatVC=%@ chat=%@ msg=%@ receiver=%@",
+            chatVC? NSStringFromClass([chatVC class]) : @"nil",
+            chat? NSStringFromClass([chat class]) : @"nil",
+            msg? NSStringFromClass([msg class]) : @"nil",
+            receiver? NSStringFromClass([receiver class]) : @"nil");
+        BOOL chatOK=chat && ([NSStringFromClass([chat class]) containsString:@"Chat"] || [NSStringFromClass([chat class]) containsString:@"Room"]);
+        if(!chatOK || !K2LooksLikeMessage(msg) || !receiver){
+            K2Log(@"read-up-to: not verified — nothing called");
+            [self toast:@"対象メッセージを特定できませんでした (ログ参照)"];
+            return;
+        }
+        SEL sel=NSSelectorFromString(@"readUpToMessage:inRoom:completion:");
+        K2ManualReadPass=YES;
+        @try{
+            ((void(*)(id,SEL,id,id,id))objc_msgSend)(receiver,sel,msg,chat,^{});
+            K2Hit(@"read.manual.called");
+            K2Log(@"read-up-to: called %@.readUpToMessage:inRoom:completion:", NSStringFromClass([receiver class]));
+            [self toast:@"このメッセージまで既読を送信しました (探索型)"];
+        }@catch(__unused id e){
+            K2Log(@"read-up-to: call threw");
+            [self toast:@"既読送信でエラーになりました (ログ参照)"];
+        }
+        K2ManualReadPass=NO;
+    }@catch(__unused id e){ K2ManualReadPass=NO; K2Log(@"read-up-to: probe threw"); }
+}
+- (void)k2_flexCopyTap{
+    K2Hit(@"flex.tap");
+    @try{
+        UIWindow *w=[self keyWindow];
+        NSString *json=w? K2FindFlexJSON(w,0) : nil;
+        if(!json){ K2Log(@"flex: JSON not found in hierarchy"); [self toast:@"Flex JSONが見つかりませんでした (ログ参照)"]; return; }
+        [UIPasteboard generalPasteboard].string=json;
+        K2Hit(@"flex.copy");
+        K2Log(@"flex: copied JSON (%lu chars, content not logged)", (unsigned long)json.length);
+        [self toast:@"Flex JSONをコピーしました"];
+    }@catch(__unused id e){ K2Log(@"flex: probe threw"); }
+}
+- (void)k2_saveProfileImageTap:(UIButton*)sender{
+    K2Hit(@"profile.save.tap");
+    UIImage *img=objc_getAssociatedObject(sender,@"k2image");
+    if(![img isKindOfClass:[UIImage class]]){ K2Log(@"profile save: no image attached"); [self toast:@"保存できる画像がありませんでした"]; return; }
+    UIImageWriteToSavedPhotosAlbum(img, self, @selector(k2_image:didFinishSavingWithError:contextInfo:), NULL);
+}
+- (void)k2_image:(UIImage*)image didFinishSavingWithError:(NSError*)error contextInfo:(void*)ctx{
+    (void)image; (void)ctx;
+    if(error){ K2Log(@"profile save failed: %@", error); [self toast:@"写真への保存に失敗しました (権限を確認してください)"]; }
+    else { K2Hit(@"profile.save.ok"); K2Log(@"profile save: saved to photo library"); [self toast:@"写真に保存しました"]; }
 }
 @end
 
@@ -1621,6 +1944,49 @@ static void K2OnVCAppeared(UIViewController *vc){
     NSString *cn=NSStringFromClass([vc class]);
     if([cn containsString:@"Theme"]){ @try{ K2CaptureThemeContext(vc, cn, 0); }@catch(__unused id e){} }
     if([cn containsString:@"ChatViewController"]) K2ProbeMuteKeypath(vc);
+    // v1.3.0 profile-image save (default OFF): in profile / image-viewer
+    // screens, attach a save button for the largest image view on screen.
+    if(K2B(@"profileImageSave", NO) && ([cn containsString:@"Profile"] || [cn containsString:@"PhotoViewer"] || [cn containsString:@"ImageViewer"])){
+        @try{
+            UIView *view=vc.view;
+            if(view && ![view viewWithTag:987662]){
+                UIImageView *best=nil; CGFloat bestArea=0;
+                NSMutableArray *stack=[NSMutableArray arrayWithObject:view];
+                while(stack.count){
+                    UIView *v=stack.lastObject; [stack removeLastObject];
+                    if([v isKindOfClass:[UIImageView class]]){
+                        UIImageView *iv=(UIImageView*)v;
+                        CGFloat area=iv.bounds.size.width*iv.bounds.size.height;
+                        if(iv.image && iv.bounds.size.width>=150 && iv.bounds.size.height>=150 && area>bestArea){ best=iv; bestArea=area; }
+                    }
+                    for(UIView *s in v.subviews) [stack addObject:s];
+                }
+                if(best){
+                    UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
+                    b.tag=987662;
+                    b.translatesAutoresizingMaskIntoConstraints=NO;
+                    b.backgroundColor=[UIColor colorWithRed:0.02 green:0.72 blue:0.32 alpha:0.92];
+                    b.layer.cornerRadius=8;
+                    [b setTitle:@"画像を保存" forState:UIControlStateNormal];
+                    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+                    b.titleLabel.font=[UIFont boldSystemFontOfSize:14];
+                    objc_setAssociatedObject(b,@"k2image",best.image,OBJC_ASSOCIATION_RETAIN);
+                    [b addTarget:[K2Helper shared] action:@selector(k2_saveProfileImageTap:) forControlEvents:UIControlEventTouchUpInside];
+                    [view addSubview:b];
+                    [NSLayoutConstraint activateConstraints:@[
+                        [b.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
+                        [b.bottomAnchor constraintEqualToAnchor:view.safeAreaLayoutGuide.bottomAnchor constant:-16],
+                        [b.widthAnchor constraintEqualToConstant:200],
+                        [b.heightAnchor constraintEqualToConstant:44],
+                    ]];
+                    K2Hit(@"profile.save.button");
+                    K2Log(@"profile save button injected into %@ (image %.0fx%.0f)", cn, best.image.size.width, best.image.size.height);
+                } else {
+                    K2Log(@"profile save: no large image view in %@", cn);
+                }
+            }
+        }@catch(__unused id e){ K2Log(@"profile save: probe threw in %@", cn); }
+    }
     if(K2B(@"ipadLogin", NO) && [cn containsString:@"SecondaryLogin"]){
         UIView *view=vc.view;
         if(view && ![view viewWithTag:987657]){
@@ -1673,6 +2039,46 @@ static void K2DiscoveryLog120(void){
     free(classes);
 }
 
+// v1.3.0 seasonal effects: discovery only (default OFF). The period-window
+// rewrite needs the Thrift request context from getChatEffectMetaList,
+// which we still cannot capture safely, so no behaviour is changed; this
+// dumps the concrete ChatEffect classes/methods present in this build so
+// a device log can show the real fetch path for a future attempt.
+static void K2DiscoverySeasonal(void){
+    if(!K2B(@"seasonalDiscovery", NO)){ K2Log(@"seasonal discovery OFF, skip"); return; }
+    NSArray<NSString*> *subs=@[@"ChatEffect",@"AnimationBackgroundEffect",@"EventEffect"];
+    int n=objc_getClassList(NULL,0); if(n<=0) return;
+    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    for(NSString *sub in subs){
+        int logged=0;
+        for(int i=0;i<n && logged<12;i++){
+            NSString *cn=NSStringFromClass(classes[i]);
+            if(![cn containsString:sub]) continue;
+            unsigned int mc=0; Method *methods=class_copyMethodList(classes[i],&mc);
+            NSMutableArray *names=[NSMutableArray array];
+            for(unsigned int j=0;j<mc && j<40;j++) [names addObject:NSStringFromSelector(method_getName(methods[j]))];
+            if(methods) free(methods);
+            K2Log(@"seasonal discovery %@ (%u methods): %@", cn, mc, [names componentsJoinedByString:@", "]);
+            logged++;
+        }
+        K2Log(@"seasonal discovery %@ classes logged: %d", sub, logged);
+    }
+    // Selector-level evidence for the meta fetch path.
+    for(NSString *ss in @[@"getChatEffectMetaList",@"getChatEffectMetaListWithCompletion:",@"chatEffectMetaList"]){
+        SEL sel=NSSelectorFromString(ss);
+        int found=0;
+        for(int i=0;i<n && found<8;i++){
+            if(class_getInstanceMethod(classes[i],sel) || class_getClassMethod(classes[i],sel)){
+                K2Log(@"seasonal discovery selector %@ on %@", ss, NSStringFromClass(classes[i]));
+                found++;
+            }
+        }
+        K2Log(@"seasonal discovery selector %@ owners: %d", ss, found);
+    }
+    free(classes);
+    K2Log(@"seasonal: discovery only — period-limit removal NOT implemented (Thrift context capture unverified)");
+}
+
 // ================= init =================
 // v1.1.1 staging (crash isolation):
 //  stage 0 (constructor): create the log folder/file and decide safe mode.
@@ -1717,6 +2123,7 @@ static void K2InstallFeatureHooks(void){
         @[@"login observe", ^{ K2HookLoginObserve(); }],
         @[@"discovery log", ^{ K2DiscoveryLog(); }],
         @[@"discovery log (v1.2.0 targets)", ^{ K2DiscoveryLog120(); }],
+        @[@"seasonal discovery (v1.3.0, opt-in)", ^{ K2DiscoverySeasonal(); }],
     ] retain];
     K2Log(@"stage2: installing %lu feature hooks (dispersed 0.25s apart, checkpointed)", (unsigned long)steps.count);
     for(NSUInteger i=0;i<steps.count;i++){
