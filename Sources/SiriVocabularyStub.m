@@ -14,12 +14,15 @@
 // It also keeps the app in its primary-device login flow on iPad:
 // the secondary-device login mode flag is pinned off at the storage
 // layer (writes are forced to NO, reads are left truthful so other
-// code that checks the stored value behaves consistently), and the
-// device idiom is reported as phone, which is the same mechanism the
-// primary mode itself uses. If a secondary login screen still appears
-// (e.g. state carried over from an earlier install), any injected
-// "back to primary login" button is removed and the app's own
-// primary-login transition is driven automatically, once.
+// code that checks the stored value behaves consistently). The
+// device idiom is deliberately NOT spoofed: reporting phone on iPad
+// made the login flow inconsistent with the device registration and
+// could surface a "device has been initialized" account reset alert.
+// The secondary-device login entry button on the welcome screen is
+// removed from the view hierarchy instead. If a secondary login
+// screen still appears (state carried over from an earlier install),
+// any injected "back to primary login" button is removed and the
+// app's own primary-login transition is driven automatically, once.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -149,18 +152,6 @@ static void InstallWriteHooks(void) {
     }
 }
 
-static UIUserInterfaceIdiom StubUserInterfaceIdiom(id self, SEL _cmd) {
-    (void)self;
-    (void)_cmd;
-    return UIUserInterfaceIdiomPhone;
-}
-
-static void InstallIdiomHook(void) {
-    Method m = class_getInstanceMethod([UIDevice class], @selector(userInterfaceIdiom));
-    if (m != NULL && method_getImplementation(m) != (IMP)StubUserInterfaceIdiom) {
-        method_setImplementation(m, (IMP)StubUserInterfaceIdiom);
-    }
-}
 
 static void HideBackToPrimaryButtons(UIView *view) {
     for (UIView *sub in [view.subviews copy]) {
@@ -179,6 +170,56 @@ static void HideBackToPrimaryButtons(UIView *view) {
         }
         HideBackToPrimaryButtons(sub);
     }
+}
+
+
+static BOOL IsSecondaryLoginTitle(NSString *text) {
+    if (text.length == 0) return NO;
+    return [text containsString:@"サブ端末ログイン"] ||
+           [text containsString:@"サブ端末でログイン"] ||
+           [text containsString:@"Secondary Device Login"] ||
+           [text containsString:@"Log In as Secondary"] ||
+           [text containsString:@"Login as Secondary"];
+}
+
+static void HideSecondaryLoginButtons(UIView *view) {
+    for (UIView *sub in [view.subviews copy]) {
+        if ([sub isKindOfClass:[UIButton class]]) {
+            UIButton *button = (UIButton *)sub;
+            NSString *title = button.currentTitle ?: button.titleLabel.text ?: @"";
+            NSString *label = button.accessibilityLabel ?: @"";
+            if (IsSecondaryLoginTitle(title) || IsSecondaryLoginTitle(label)) {
+                button.hidden = YES;
+                button.userInteractionEnabled = NO;
+                [button removeFromSuperview];
+                NSLog(@"[SiriVocabularyStub] removed secondary login button");
+                continue;
+            }
+        }
+        HideSecondaryLoginButtons(sub);
+    }
+}
+
+static void ScanWindowsForSecondaryLoginButton(void) {
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        HideSecondaryLoginButtons(window);
+    }
+}
+
+static void StartSecondaryButtonScanner(void) {
+    // The welcome screen is built after launch and may be rebuilt on
+    // login-state changes, so scan briefly and repeatedly. This only
+    // touches buttons whose title is the secondary-login entry.
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        for (int i = 0; i < 40; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.5 * i * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                ScanWindowsForSecondaryLoginButton();
+            });
+        }
+    });
 }
 
 static void RedirectToPrimaryLogin(UIViewController *vc) {
@@ -284,8 +325,10 @@ static void InstallSecondaryScreenHook(void) {
 static void InstallPrimaryLoginPinning(void) {
     InstallWriteHooks();
     PinSecondaryLoginOff();
-    InstallIdiomHook();
     InstallSecondaryScreenHook();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        StartSecondaryButtonScanner();
+    });
 }
 
 static void SiriVocabularyStubImageAdded(const struct mach_header *header, intptr_t slide) {
@@ -294,7 +337,6 @@ static void SiriVocabularyStubImageAdded(const struct mach_header *header, intpt
     if (!atomic_load(&gSiriInstalled)) {
         SiriVocabularyStubInstall();
     }
-    InstallIdiomHook();
     InstallSecondaryScreenHook();
     PinSecondaryLoginOff();
 }
@@ -309,8 +351,7 @@ static void SiriVocabularyStubInit(void) {
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        InstallIdiomHook();
-        InstallSecondaryScreenHook();
+            InstallSecondaryScreenHook();
         PinSecondaryLoginOff();
     });
 }
