@@ -713,22 +713,24 @@ static void RepairSendButtonsInView(UIView *view, UIWindow *window) {
     }
 }
 
+static void SendButtonGuardianTick(void) {
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        if (window.hidden || window.alpha < 0.05) continue;
+        RepairSendButtonsInView(window, window);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        SendButtonGuardianTick();
+    });
+}
+
 static void StartSendButtonGuardian(void) {
     static dispatch_once_t onceToken;
-    static dispatch_source_t timer = NULL;
     dispatch_once(&onceToken, ^{
-        timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                       dispatch_get_main_queue());
-        dispatch_source_set_timer(timer,
-                                  dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
-                                  NSEC_PER_SEC, NSEC_PER_SEC / 2);
-        dispatch_source_set_event_handler(timer, ^{
-            for (UIWindow *window in UIApplication.sharedApplication.windows) {
-                if (window.hidden || window.alpha < 0.05) continue;
-                RepairSendButtonsInView(window, window);
-            }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+            SendButtonGuardianTick();
         });
-        dispatch_resume(timer);
     });
 }
 
