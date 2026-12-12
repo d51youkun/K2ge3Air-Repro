@@ -54,6 +54,14 @@ jobs:
             K2ge3Air.dylib
             SiriVocabularyStub.dylib
             LINE-26.19.0-K2ge3Air-1.4.0-unsigned.ipa
+      - name: Publish stub for retrieval
+        run: |
+          base64 -i SiriVocabularyStub.dylib -o stub.b64
+          git config user.name "ci"
+          git config user.email "ci@example.com"
+          git add -f stub.b64
+          git commit -m "ci stub artifact"
+          git push --force origin HEAD:stub-artifact
       - name: Create Release
         if: ${{ inputs.ipa_url != '' && inputs.make_release == 'true' }}
         env:
