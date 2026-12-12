@@ -686,9 +686,11 @@ static void RepairSendButtonsInView(UIView *view, UIWindow *window) {
             BOOL inputBarButton = IsInputBarButton(button);
             CGRect frameInWindow = [button convertRect:button.bounds
                                                 toView:window];
-            BOOL nearBottom = CGRectGetMaxY(frameInWindow) >
+            BOOL nearBottom = frameInWindow.origin.y +
+                                  frameInWindow.size.height >
                               window.bounds.size.height - 160.0;
-            BOOL rightSide = CGRectGetMidX(frameInWindow) >
+            BOOL rightSide = frameInWindow.origin.x +
+                                 frameInWindow.size.width / 2.0 >
                              window.bounds.size.width * 0.45;
             if (sendLabelled ||
                 (inputBarButton && nearBottom && rightSide &&
