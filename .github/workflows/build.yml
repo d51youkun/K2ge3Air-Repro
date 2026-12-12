@@ -42,23 +42,23 @@ jobs:
           mv work/Payload/LINE.app/LINE.injected work/Payload/LINE.app/LINE
           chmod +x work/Payload/LINE.app/LINE
           rm -rf work/Payload/LINE.app/_CodeSignature
-          cd work && zip -qr ../LINE-26.19.0-K2ge3Air-1.3.0-unsigned.ipa Payload iTunesArtwork 2>/dev/null || zip -qr ../LINE-26.19.0-K2ge3Air-1.3.0-unsigned.ipa Payload
+          cd work && zip -qr ../LINE-26.19.0-K2ge3Air-1.4.0-unsigned.ipa Payload iTunesArtwork 2>/dev/null || zip -qr ../LINE-26.19.0-K2ge3Air-1.4.0-unsigned.ipa Payload
           cd ..
-          ls -lh LINE-26.19.0-K2ge3Air-1.3.0-unsigned.ipa
-          python3 tools/verify_ipa.py LINE-26.19.0-K2ge3Air-1.3.0-unsigned.ipa
+          ls -lh LINE-26.19.0-K2ge3Air-1.4.0-unsigned.ipa
+          python3 tools/verify_ipa.py LINE-26.19.0-K2ge3Air-1.4.0-unsigned.ipa
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: K2ge3Air-1.3.0-package
+          name: K2ge3Air-1.4.0-package
           path: |
             K2ge3Air.dylib
-            LINE-26.19.0-K2ge3Air-1.3.0-unsigned.ipa
+            LINE-26.19.0-K2ge3Air-1.4.0-unsigned.ipa
       - name: Create Release
         if: ${{ inputs.ipa_url != '' && inputs.make_release == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v1.3.0 LINE-26.19.0-K2ge3Air-1.3.0-unsigned.ipa K2ge3Air.dylib \
-            --title "K2ge3Air-Repro v1.3.0" \
-            --notes "K2ge3Air-Repro v1.3.0 (research build). See README and docs." \
-          || gh release upload v1.3.0 LINE-26.19.0-K2ge3Air-1.3.0-unsigned.ipa K2ge3Air.dylib --clobber
+          gh release create v1.4.0 LINE-26.19.0-K2ge3Air-1.4.0-unsigned.ipa K2ge3Air.dylib \
+            --title "K2ge3Air-Repro v1.4.0" \
+            --notes "K2ge3Air-Repro v1.4.0 (research build). See README and docs." \
+          || gh release upload v1.4.0 LINE-26.19.0-K2ge3Air-1.4.0-unsigned.ipa K2ge3Air.dylib --clobber
