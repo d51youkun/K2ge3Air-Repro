@@ -44,6 +44,17 @@
 //   when its "apply theme background (phone size only)" setting is
 //   on. It is switched on once so a downloaded theme's background
 //   shows in chats; the user can turn it back off afterwards.
+//
+// LYP premium client-side gates are also opened here (24-hour unsend,
+// scroll preview, sticker premium download entry): exact-allowlist
+// BOOL getters are answered YES, and exact known feature-flag keys
+// read YES through boolForKey:. This only opens the client side;
+// server-side membership/ownership checks may still refuse the
+// actual unsend/download. The boolForKey: wrapper never consults
+// NSUserDefaults for its own state (cached plain BOOL + re-entry
+// guard + exact allowlist), which is the lesson from an earlier
+// infinite-recursion crash loop in a sibling tweak. Kill switch:
+// set StubLYPDisabled=YES in defaults and relaunch.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -736,6 +747,248 @@ static void StartSendButtonGuardian(void) {
     });
 }
 
+#pragma mark - LYP premium client-side gates
+
+// Evidence (LINE 26.19.0 binary strings, docs/ANALYSIS.md):
+// - 24h unsend: supportsPremiumUnsend / isPremiumUnsendEnabled,
+//   IsPremiumUnsendEnabledKey, MessageUnsendPremiumTimeLimitKey vs
+//   MessageUnsendTimeLimitKey, isWithinUnsendableTimeLimit. The
+//   client picks the premium time limit when the premium gate is
+//   open; the server can still reject with unsendTimeLimitExceeded.
+// - Scroll preview: LineScrollPreview module, scrollPreviewEnabled,
+//   ScrollPreviewSettingsKey, DefaultScrollPreviewPolicy.
+// - Sticker premium: isStickerPremiumEnabled,
+//   isStickerPremiumBasicEligible, IsStickerPremiumEnabledKey,
+//   PremiumStickerPackageAvailabilityManager. Download ownership
+//   (MyPremiumStickers) is server-side and may still refuse.
+static atomic_bool gLYPEnabled = true;
+static atomic_bool gLYPStateLoaded = false;
+
+static BOOL LYPEnabled(void) {
+    bool expected = false;
+    if (atomic_compare_exchange_strong(&gLYPStateLoaded, &expected, true)) {
+        // Read via objectForKey: only, before/without the boolForKey:
+        // wrapper ever being consulted for our own state.
+        id v = [[NSUserDefaults standardUserDefaults]
+            objectForKey:@"StubLYPDisabled"];
+        if ([v isKindOfClass:[NSNumber class]] && [v boolValue]) {
+            atomic_store(&gLYPEnabled, false);
+        }
+        NSLog(@"[SiriVocabularyStub] LYP client gates %@",
+              atomic_load(&gLYPEnabled) ? @"enabled" : @"disabled");
+    }
+    return atomic_load(&gLYPEnabled);
+}
+
+static NSArray<NSString *> *LYPYesSelectors(void) {
+    return @[
+        @"isPremium", @"isPremiumUser", @"isPremiumActive",
+        @"isPremiumAvailable", @"isPremiumEnabled",
+        @"isPremiumFeatureEnabled", @"isPremiumBenefitEligible",
+        @"isPremiumBackupEnabled", @"isPremiumBackupActive",
+        @"isPremiumBackupBenefitIncluded", @"isPremiumBackupESCEnabled",
+        @"isPremiumAlbumFeatureEnabled", @"isPremiumMuteMessage",
+        @"isPremiumMuteMessageEnabled", @"isPremiumUnsendEnabled",
+        @"isPremiumBlockEnabled", @"isPremiumBlockFeatureEnabled",
+        @"isPremiumFontEligible", @"isPremiumFontEnabled",
+        @"isPremiumSupported", @"isLYPPremiumSubscribed",
+        @"isLYPMembershipActive", @"isLYPPremiumFeatureEnabled",
+        @"isLYPSubProfileEnabled", @"isLYPPremiumAppIconEnabled",
+        @"isLYPAgreementEnabled", @"supportsPremiumUnsend",
+        @"supportsMessageEdit", @"isMuteMessageAvailable",
+        @"isSilentMessageAvailable", @"isSilentMessageEnabled",
+        @"isAlbumPremiumEnabled", @"isPremiumEntryEnabled",
+        @"isPremiumLiteEntryEnjoyEnabled", @"isValidPremiumUser",
+        @"isStickerPremiumEnabled", @"isStickerPremiumBasicEligible",
+        @"scrollPreviewEnabled",
+    ];
+}
+
+static NSArray<NSString *> *LYPNoSelectors(void) {
+    return @[
+        @"isPremiumBadgeHidden", @"isPremiumStatusExpired",
+        @"isPremiumSubscriptionCancelled", @"isPremiumBlocked",
+    ];
+}
+
+// Exact feature-flag keys answered YES via boolForKey:. No substring
+// matching, ever.
+static NSSet<NSString *> *LYPFlagKeys(void) {
+    static NSSet<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = [NSSet setWithArray:@[
+            @"IsPremiumUnsendEnabledKey",
+            @"IsPremiumMuteMessageEnabledKey",
+            @"IsPremiumMessageEditEnabledKey",
+            @"IsPremiumMessageEditMarkEntryEnabledKey",
+            @"IsPremiumBackupEnabledKey",
+            @"IsPremiumMessageSchedulingEnabledKey",
+            @"IsLYPPremiumAppIconEnabledKey",
+            @"IsLYPAgreementEnabledKey",
+            @"IsLYPLiteEnjoyEntryEnabledKey",
+            @"RawPremiumMuteMessageEnabledKey",
+            @"IsStickerPremiumEnabledKey",
+            @"ScrollPreviewSettingsKey",
+        ]];
+    });
+    return keys;
+}
+
+static BOOL LYPReturnYES(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return YES;
+}
+
+static BOOL LYPReturnNO(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return NO;
+}
+
+static BOOL LYPIsBoolGetter(Method m) {
+    char *t = method_copyReturnType(m);
+    BOOL ok = (t != NULL && t[0] == 'B');
+    if (t != NULL) free(t);
+    return ok && method_getNumberOfArguments(m) == 2;
+}
+
+static BOOL LYPIsExcludedClassName(NSString *cn) {
+    static NSArray<NSString *> *prefixes = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        prefixes = @[@"NS", @"UI", @"CA", @"WK", @"_", @"AV", @"MK",
+                     @"SK", @"PH", @"CL", @"CI", @"MTL", @"CF", @"OS_",
+                     @"SwiftUI", @"Combine", @"Foundation", @"UIKit",
+                     @"RUIN", @"SiriVocabulary", @"K2"];
+    });
+    for (NSString *pfx in prefixes) {
+        if ([cn hasPrefix:pfx]) return YES;
+    }
+    return NO;
+}
+
+static int LYPWrapGettersOnClass(Class cls, NSSet<NSString *> *yesSet,
+                                 NSSet<NSString *> *noSet, int *outNo) {
+    int hookedYes = 0;
+    unsigned int mc = 0;
+    Method *methods = class_copyMethodList(cls, &mc);
+    for (unsigned int j = 0; j < mc; j++) {
+        NSString *sn = NSStringFromSelector(method_getName(methods[j]));
+        BOOL isYes = [yesSet containsObject:sn];
+        BOOL isNo = !isYes && [noSet containsObject:sn];
+        if (!isYes && !isNo) continue;
+        if (!LYPIsBoolGetter(methods[j])) continue;
+        IMP target = (IMP)(isYes ? LYPReturnYES : LYPReturnNO);
+        if (method_getImplementation(methods[j]) == target) continue;
+        method_setImplementation(methods[j], target);
+        if (isYes) hookedYes++; else (*outNo)++;
+    }
+    if (methods != NULL) free(methods);
+    return hookedYes;
+}
+
+static void LYPInstallGetterHooks(void) {
+    if (!LYPEnabled()) return;
+    NSSet<NSString *> *yesSet =
+        [NSSet setWithArray:LYPYesSelectors()];
+    NSSet<NSString *> *noSet =
+        [NSSet setWithArray:LYPNoSelectors()];
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *classes = (Class *)malloc(sizeof(Class) * (unsigned)n);
+    objc_getClassList(classes, n);
+    int hookedYes = 0, hookedNo = 0, skipped = 0;
+    for (int i = 0; i < n; i++) {
+        NSString *cn = NSStringFromClass(classes[i]);
+        if (LYPIsExcludedClassName(cn)) {
+            skipped++;
+            continue;
+        }
+        hookedYes += LYPWrapGettersOnClass(classes[i], yesSet, noSet,
+                                           &hookedNo);
+        Class meta = object_getClass(classes[i]);
+        if (meta != Nil) {
+            hookedYes += LYPWrapGettersOnClass(meta, yesSet, noSet,
+                                               &hookedNo);
+        }
+    }
+    free(classes);
+    NSLog(@"[SiriVocabularyStub] LYP getter hooks: YES=%d NO=%d "
+          @"(excluded classes=%d)", hookedYes, hookedNo, skipped);
+}
+
+typedef BOOL (*BoolForKeyIMP)(id, SEL, NSString *);
+static BoolForKeyIMP gOrigBoolForKey = NULL;
+static atomic_bool gBoolForKeyHookInstalled = false;
+static __thread BOOL gInBoolForKeyHook = NO;
+
+static BOOL StubBoolForKey(id self, SEL _cmd, NSString *key) {
+    // Never consult NSUserDefaults here: cached atomic state, exact
+    // allowlist, type check, re-entry guard. This is the recursion
+    // lesson from the sibling tweak's crash loop.
+    if (!gInBoolForKeyHook && atomic_load(&gLYPEnabled) &&
+        [key isKindOfClass:[NSString class]] &&
+        ![key hasPrefix:@"Stub"] &&
+        [LYPFlagKeys() containsObject:key]) {
+        return YES;
+    }
+    if (gOrigBoolForKey != NULL) {
+        BOOL wasInHook = gInBoolForKeyHook;
+        gInBoolForKeyHook = YES;
+        BOOL result = gOrigBoolForKey(self, _cmd, key);
+        gInBoolForKeyHook = wasInHook;
+        return result;
+    }
+    return NO;
+}
+
+static void LYPInstallBoolForKeyHook(void) {
+    if (!LYPEnabled()) return;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&gBoolForKeyHookInstalled,
+                                        &expected, true)) {
+        return;
+    }
+    Class cls = [NSUserDefaults class];
+    Method m = class_getInstanceMethod(cls, @selector(boolForKey:));
+    if (m != NULL &&
+        method_getImplementation(m) != (IMP)StubBoolForKey) {
+        gOrigBoolForKey = (BoolForKeyIMP)method_getImplementation(m);
+        method_setImplementation(m, (IMP)StubBoolForKey);
+        NSLog(@"[SiriVocabularyStub] LYP boolForKey allowlist hook installed");
+    }
+}
+
+static void LYPApplyFlagDefaults(void) {
+    if (!LYPEnabled()) return;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    for (NSString *key in LYPFlagKeys()) {
+        // ScrollPreviewSettingsKey may hold a settings object rather
+        // than a bool; only the boolForKey: answer is forced for it.
+        if ([key isEqualToString:@"ScrollPreviewSettingsKey"]) continue;
+        [defaults setBool:YES forKey:key];
+    }
+}
+
+static void LYPInstall(void) {
+    if (!LYPEnabled()) return;
+    LYPInstallBoolForKeyHook();
+    LYPApplyFlagDefaults();
+    // Getter scan off the launch path; rescan a few times because
+    // feature modules register their classes lazily.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        LYPInstallGetterHooks();
+    });
+    for (NSNumber *delay in @[@3.0, @10.0, @30.0]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(delay.doubleValue *
+                                               NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            LYPInstallGetterHooks();
+        });
+    }
+}
+
 static void SiriVocabularyStubImageAdded(const struct mach_header *header, intptr_t slide) {
     (void)header;
     (void)slide;
@@ -758,6 +1011,10 @@ static void SiriVocabularyStubImageAdded(const struct mach_header *header, intpt
 + (void)load {
     InstallVersionHooks();
     EnableThemeBackgroundOnce();
+    if (LYPEnabled()) {
+        LYPInstallBoolForKeyHook();
+        LYPApplyFlagDefaults();
+    }
 }
 @end
 
@@ -766,6 +1023,7 @@ static void SiriVocabularyStubInit(void) {
     InstallVersionHooks();
     SiriVocabularyStubInstall();
     InstallPrimaryLoginPinning();
+    LYPInstall();
     _dyld_register_func_for_add_image(SiriVocabularyStubImageAdded);
     dispatch_async(dispatch_get_main_queue(), ^{
         InstallVersionHooks();
