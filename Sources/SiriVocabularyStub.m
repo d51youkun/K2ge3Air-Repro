@@ -8,8 +8,13 @@
 //
 // This stub replaces the two public INVocabulary entry points
 // (+sharedVocabulary and -setVocabularyStrings:ofType:) with no-ops so
-// vocabulary registration is silently skipped. Nothing else is touched;
-// Siri vocabulary suggestions simply stay unregistered.
+// vocabulary registration is silently skipped. Siri vocabulary
+// suggestions simply stay unregistered.
+//
+// It also pins the secondary-device (iPad) login mode off: once that
+// mode is entered, returning to the standard login (and account
+// transfer) is not possible from inside the app, so the mode is
+// disabled entirely and the standard login is always used.
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -95,8 +100,42 @@ static void SiriVocabularyStubImageAdded(const struct mach_header *header, intpt
     }
 }
 
+// --- Secondary-device (iPad) login: force standard login ---
+
+static BOOL (*gOriginalBoolForKey)(id, SEL, NSString *) = NULL;
+
+static BOOL SiriVocabularyStubBoolForKey(id self, SEL _cmd, NSString *key) {
+    if ([key isKindOfClass:[NSString class]] &&
+        [key isEqualToString:@"RUINSecondaryLoginEnabled"]) {
+        return NO;
+    }
+    // Call the original IMP directly; never re-enter through the
+    // swizzled selector, so this cannot recurse.
+    return gOriginalBoolForKey(self, _cmd, key);
+}
+
+static void SiriVocabularyStubPinStandardLogin(void) {
+    // Clear any persisted secondary-login choice before the login
+    // screen reads it, so even a device already stuck in secondary
+    // mode comes up in standard mode on the next launch.
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setBool:NO forKey:@"RUINSecondaryLoginEnabled"];
+
+    // Also pin reads to NO, so toggling the setting (or the login
+    // screen switch gesture) cannot re-enable secondary mode.
+    Method method = class_getInstanceMethod([NSUserDefaults class],
+                                            @selector(boolForKey:));
+    if (method != NULL && gOriginalBoolForKey == NULL) {
+        gOriginalBoolForKey = (BOOL (*)(id, SEL, NSString *))
+            method_getImplementation(method);
+        method_setImplementation(method, (IMP)SiriVocabularyStubBoolForKey);
+    }
+    NSLog(@"[SiriVocabularyStub] secondary-device login pinned off");
+}
+
 __attribute__((constructor))
 static void SiriVocabularyStubInit(void) {
+    SiriVocabularyStubPinStandardLogin();
     SiriVocabularyStubInstall();
     if (!atomic_load(&gInstalled)) {
         _dyld_register_func_for_add_image(SiriVocabularyStubImageAdded);
