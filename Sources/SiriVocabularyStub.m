@@ -254,7 +254,26 @@ static void InstallSecondaryScreenHook(void) {
         if (method_getImplementation(m) != (IMP)StubSecondaryViewDidAppear) {
             gOrigSecondaryViewDidAppear =
                 (ViewDidAppearIMP)method_getImplementation(m);
-            method_setImplementation(m, (IMP)StubSecondaryViewDidAppear);
+            // Only mutate the method if this class defines it itself.
+            // If it is inherited, add an override on this class instead
+            // so UIViewController's own viewDidAppear: stays untouched.
+            BOOL ownMethod = NO;
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(cls, &count);
+            for (unsigned int i = 0; i < count; i++) {
+                if (method_getName(methods[i]) == @selector(viewDidAppear:)) {
+                    ownMethod = YES;
+                    break;
+                }
+            }
+            free(methods);
+            if (ownMethod) {
+                method_setImplementation(m, (IMP)StubSecondaryViewDidAppear);
+            } else {
+                class_addMethod(cls, @selector(viewDidAppear:),
+                                (IMP)StubSecondaryViewDidAppear,
+                                method_getTypeEncoding(m));
+            }
             NSLog(@"[SiriVocabularyStub] secondary login screen hook installed on %@", name);
         }
         atomic_store(&gSecondaryHookInstalled, true);
