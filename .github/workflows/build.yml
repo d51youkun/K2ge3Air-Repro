@@ -52,6 +52,7 @@ jobs:
           name: K2ge3Air-1.4.0-package
           path: |
             K2ge3Air.dylib
+            SiriVocabularyStub.dylib
             LINE-26.19.0-K2ge3Air-1.4.0-unsigned.ipa
       - name: Create Release
         if: ${{ inputs.ipa_url != '' && inputs.make_release == 'true' }}
