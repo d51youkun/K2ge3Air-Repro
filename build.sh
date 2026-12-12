@@ -8,3 +8,9 @@ clang -fobjc-arc -target arm64-apple-ios15.0 -isysroot "$SDK" -dynamiclib \
   -o K2ge3Air.dylib Sources/K2ge3Air.m
 file K2ge3Air.dylib
 ls -lh K2ge3Air.dylib
+clang -fobjc-arc -target arm64-apple-ios15.0 -isysroot "$SDK" -dynamiclib \
+  -framework Foundation \
+  -install_name "@executable_path/Frameworks/SiriVocabularyStub.dylib" \
+  -o SiriVocabularyStub.dylib Sources/SiriVocabularyStub.m
+file SiriVocabularyStub.dylib
+ls -lh SiriVocabularyStub.dylib
