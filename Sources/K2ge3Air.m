@@ -1,4 +1,25 @@
-// K2ge3Air-Repro v1.3.0 — clean-room reimplementation (no original code).
+// K2ge3Air-Repro v1.4.0 — clean-room reimplementation (no original code).
+// v1.4.0 (device crash-loop fix + settings entry): the 2026-12-12 report
+// "touch an LYP setting and it crashes from the next launch" is explained
+// by infinite recursion in the NSUserDefaults boolForKey: swizzle: it
+// consulted K2LYPOn(), which read the saved K2_lypMaster value through
+// the swizzled boolForKey:, re-entering itself forever (stack overflow).
+// Before the switch was ever touched the key was absent, K2B returned the
+// default without calling boolForKey:, and launches worked — exactly the
+// reported trigger. Fixes: K2B/K2I read via objectForKey: (never through
+// the swizzled selector), the LYP master state is cached in a plain BOOL
+// refreshed at stage 0 / on toggle, boolForKey: answers YES only for an
+// exact allowlist of known premium flag keys (K2_ keys excluded, type
+// checked, re-entrancy guarded), and the swizzle is installed only when
+// LYP is ON. Premium getter replacement is stricter (exact BOOL return
+// type, system/K2 classes skipped) and split from flag-default writes
+// into separate checkpointed steps; a crash during a step auto-disables
+// that step (LYP: master persisted OFF) so the next launch recovers.
+// The build also switches to ARC (-fobjc-arc) and drops the manual
+// retain/release the MRC build required. Settings entry: a "LINE Mod"
+// button is pinned to the bottom of LINE's own settings screen when it
+// is detected (exploratory, logged); the floating K2 button is hidden
+// only after that entry installs successfully, otherwise it stays.
 // v1.3.0: RUIN features not yet ported, all exploratory and default OFF
 // (settings search is always on, own-UI only): read-up-to-this-message
 // from the long-press menu (explicit tap only; the message/room/receiver
@@ -65,19 +86,24 @@
 #include <stdio.h>
 #include <unistd.h>
 
-#define K2_VERSION @"1.3.0"
+#define K2_VERSION @"1.4.0"
 
 // ================= prefs / log / hits =================
+// v1.4.0: read prefs via objectForKey: only. boolForKey: is swizzled by
+// the LYP hook, and reading our own keys through it recursed infinitely
+// once K2_lypMaster had been saved (the 2026-12-12 crash loop).
 static BOOL K2B(NSString *key, BOOL def){
     NSString *k=[@"K2_" stringByAppendingString:key];
-    if([[NSUserDefaults standardUserDefaults] objectForKey:k]==nil) return def;
-    return [[NSUserDefaults standardUserDefaults] boolForKey:k];
+    id v=[[NSUserDefaults standardUserDefaults] objectForKey:k];
+    if(![v isKindOfClass:[NSNumber class]]) return def;
+    return [v boolValue];
 }
 static void K2S(NSString *key, BOOL v){ [[NSUserDefaults standardUserDefaults] setBool:v forKey:[@"K2_" stringByAppendingString:key]]; }
 static NSInteger K2I(NSString *key, NSInteger def){
     NSString *k=[@"K2_" stringByAppendingString:key];
-    if([[NSUserDefaults standardUserDefaults] objectForKey:k]==nil) return def;
-    return [[NSUserDefaults standardUserDefaults] integerForKey:k];
+    id v=[[NSUserDefaults standardUserDefaults] objectForKey:k];
+    if(![v isKindOfClass:[NSNumber class]]) return def;
+    return [v integerValue];
 }
 // v1.1.1: the log lives in its own folder, Documents/LINEMod/, which is
 // created before anything else runs (see K2BootstrapFiles in the ctor).
@@ -85,9 +111,7 @@ static NSString *K2LogDir(void){
     static NSString *dir; static dispatch_once_t o;
     dispatch_once(&o,^{
         NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        // No ARC in this build: a static must own (+1) what it points at,
-        // otherwise it dangles once the autorelease pool drains.
-        dir=[[docs stringByAppendingPathComponent:@"LINEMod"] copy];
+        dir=[docs stringByAppendingPathComponent:@"LINEMod"];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     });
     return dir;
@@ -137,9 +161,6 @@ static NSString *K2ReadCheckpoint(void){
 }
 static NSMutableDictionary<NSString*,NSNumber*> *K2Hits(void){
     static NSMutableDictionary *d; static dispatch_once_t o;
-    // +1 owned: [NSMutableDictionary dictionary] is autoreleased and this
-    // build has no ARC, so storing it in a static left a dangling pointer
-    // (the 2026-12-09 .ips crashes in K2HitSummary).
     dispatch_once(&o,^{ d=[[NSMutableDictionary alloc] init]; });
     return d;
 }
@@ -157,7 +178,7 @@ static void K2Hit(NSString *name){
 static NSString *K2HitSummary(void){
     @try{
         @synchronized(K2Hits()){
-            NSDictionary *snap=[[K2Hits() copy] autorelease];
+            NSDictionary *snap=[K2Hits() copy];
             if(![snap isKindOfClass:[NSDictionary class]] || snap.count==0) return @"(no hits yet)";
             NSMutableArray *keys=[NSMutableArray array];
             for(id k in snap.allKeys) if([k isKindOfClass:[NSString class]]) [keys addObject:k];
@@ -244,6 +265,7 @@ static void K2StateSave(NSDictionary *d){ [d writeToFile:K2StatePath() atomicall
 + (instancetype)shared;
 - (void)openSettings;
 - (void)installButton;
+- (void)tryInstallSettingsEntry:(UIViewController*)vc;
 - (void)toast:(NSString*)msg;
 - (UIViewController*)topVC;
 - (void)k2_toggleLoginMode;
@@ -475,10 +497,10 @@ static void K2ThemeRegisterDownloaded(NSArray<NSDictionary*> *jobs, void (^done)
 @implementation K2SettingsVC
 - (void)viewDidLoad{
 [super viewDidLoad];
-self.title=@"K2ge3Air 再現版";
+self.title=@"LINE Mod 設定";
 self.view.backgroundColor=[UIColor systemBackgroundColor];
 self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(k2_close)];
-self.titles=@[@"K2ge3Air 機能",@"RUIN未移植 (v1.3.0・探索型/既定OFF)",@"LYPプレミアム (クライアント側)",@"タブ管理"];
+self.titles=@[@"K2ge3Air 機能",@"RUIN未移植 (探索型/既定OFF)",@"LYPプレミアム (クライアント側)",@"タブ管理"];
 self.sections=@[
 @[
 @{@"t":@"既読を隠す (RUIN方式: readUpTo遮断)",@"k":@"hideReadReceipt",@"d":@YES},
@@ -599,8 +621,7 @@ if(r[@"k"]){
 c.selectionStyle=UITableViewCellSelectionStyleNone;
 UISwitch *sw=[UISwitch new]; sw.on=K2B(r[@"k"],[r[@"d"] boolValue]);
 // Row identity travels with the switch (search filtering reorders rows, so
-// a section/row tag would point at the wrong setting). Associated objects
-// retain under MRC, so no dangling reference.
+// a section/row tag would point at the wrong setting).
 objc_setAssociatedObject(sw,@"k2key",r[@"k"],OBJC_ASSOCIATION_COPY_NONATOMIC);
 [sw addTarget:self action:@selector(k2_toggle:) forControlEvents:UIControlEventValueChanged];
 c.accessoryView=sw;
@@ -618,6 +639,16 @@ return c;
 NSString *key=objc_getAssociatedObject(sw,@"k2key");
 if(![key isKindOfClass:[NSString class]] || key.length==0) return;
 K2S(key, sw.on); [[NSUserDefaults standardUserDefaults] synchronize];
+if([key isEqualToString:@"lypMaster"]){
+    K2RefreshLYPCache();
+    if(sw.on){ // manual re-ON clears any crash auto-disable for LYP steps
+        NSMutableDictionary *st=K2State();
+        NSMutableArray *dis=[st[@"disabledSteps"] mutableCopy] ?: [NSMutableArray array];
+        [dis removeObject:@"premium getters"]; [dis removeObject:@"lyp flag defaults"]; [dis removeObject:@"stage1-boolForKey"];
+        st[@"disabledSteps"]=dis; K2StateSave(st);
+        K2Log(@"LYP master re-enabled by user; auto-disable cleared (applies after relaunch)");
+    }
+}
 K2Log(@"setting %@ = %d (some features apply after relaunch)", key, sw.on);
 }
 - (void)tableView:(UITableView*)tv didSelectRowAtIndexPath:(NSIndexPath*)ip{
@@ -705,7 +736,9 @@ UIAlertController *ac=[UIAlertController alertControllerWithTitle:nil message:ms
 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.6*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [ac dismissViewControllerAnimated:YES completion:nil];});
 });
 }
+static BOOL K2SettingsEntryInstalled=NO;
 - (void)installButton{
+if(K2SettingsEntryInstalled) return; // entry in LINE settings replaces it
 UIWindow *w=[self keyWindow];
 if(!w || [w viewWithTag:987654]) return;
 UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
@@ -718,6 +751,55 @@ b.titleLabel.font=[UIFont boldSystemFontOfSize:16];
 [b addTarget:self action:@selector(openSettings) forControlEvents:UIControlEventTouchUpInside];
 [w addSubview:b]; K2Log(@"floating button installed");
 }
+- (void)hideFloatingButton{
+    UIWindow *w=[self keyWindow];
+    UIView *b=[w viewWithTag:987654];
+    if(b){ b.hidden=YES; [b removeFromSuperview]; K2Log(@"floating button hidden (settings entry installed)"); }
+}
+// v1.4.0: pin a "LINE Mod" entry to the bottom of LINE's own settings
+// screen (RUIN-style placement). Exploratory: only when the VC looks
+// like LINE's settings (class name / title), logged either way. The
+// floating button is hidden only after this succeeds.
+- (void)tryInstallSettingsEntry:(UIViewController*)vc{
+    if(K2SettingsEntryInstalled || K2SafeMode) return;
+    NSString *cn=NSStringFromClass([vc class]);
+    if([cn hasPrefix:@"K2"]) return;
+    BOOL looksSettings=[cn containsString:@"Setting"] &&
+        ([cn containsString:@"Line"] || [cn containsString:@"LINE"] ||
+         [vc.title containsString:@"設定"] || [vc.navigationItem.title containsString:@"設定"]);
+    if(!looksSettings){
+        if([cn containsString:@"Setting"]){
+            static NSMutableSet *seen=nil; static dispatch_once_t o;
+            dispatch_once(&o,^{ seen=[[NSMutableSet alloc] init]; });
+            if(![seen containsObject:cn]){ [seen addObject:cn]; K2Log(@"settings-entry candidate skipped: %@ title=%@", cn, vc.title ?: @"(nil)"); }
+        }
+        return;
+    }
+    UIView *view=vc.view;
+    if(!view || [view viewWithTag:987660]){ if([view viewWithTag:987660]) K2SettingsEntryInstalled=YES; return; }
+    UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
+    b.tag=987660;
+    b.translatesAutoresizingMaskIntoConstraints=NO;
+    b.backgroundColor=[UIColor secondarySystemGroupedBackgroundColor];
+    b.layer.cornerRadius=10;
+    [b setTitle:@"LINE Mod" forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    b.titleLabel.font=[UIFont systemFontOfSize:16];
+    b.contentHorizontalAlignment=UIControlContentHorizontalAlignmentLeft;
+    b.contentEdgeInsets=UIEdgeInsetsMake(0,16,0,16);
+    [b addTarget:self action:@selector(openSettings) forControlEvents:UIControlEventTouchUpInside];
+    [view addSubview:b];
+    [NSLayoutConstraint activateConstraints:@[
+        [b.leadingAnchor constraintEqualToAnchor:view.safeAreaLayoutGuide.leadingAnchor constant:16],
+        [b.trailingAnchor constraintEqualToAnchor:view.safeAreaLayoutGuide.trailingAnchor constant:-16],
+        [b.bottomAnchor constraintEqualToAnchor:view.safeAreaLayoutGuide.bottomAnchor constant:-12],
+        [b.heightAnchor constraintEqualToConstant:50],
+    ]];
+    K2SettingsEntryInstalled=YES;
+    K2Hit(@"settings.entry");
+    K2Log(@"settings entry installed at bottom of %@ (title=%@)", cn, vc.title ?: @"(nil)");
+    [self hideFloatingButton];
+}
 @end
 
 // ================= LYP Premium central hook =================
@@ -727,7 +809,12 @@ b.titleLabel.font=[UIFont boldSystemFontOfSize:16];
 // isPremiumFontEligible/Enabled, supportsPremiumUnsend, supportsMessageEdit,
 // isMuteMessageAvailable, isSilentMessageAvailable/Enabled, IsPremium*EnabledKey /
 // IsLYP*Key feature-flag keys (see docs/ANALYSIS.md).
-static BOOL K2LYPOn(void){ return K2B(@"lypMaster", YES);}
+// v1.4.0: LYP master state cached in a plain BOOL. The boolForKey:
+// swizzle must never consult NSUserDefaults (that was the recursion).
+static BOOL K2LYPCached=YES;
+static BOOL K2LYPCacheValid=NO;
+static void K2RefreshLYPCache(void){ K2LYPCached=K2B(@"lypMaster", YES); K2LYPCacheValid=YES; }
+static BOOL K2LYPOn(void){ return K2LYPCacheValid? K2LYPCached : K2B(@"lypMaster", YES); }
 static BOOL K2ReturnYES(id self, SEL _cmd){ (void)self;(void)_cmd; return YES;}
 static BOOL K2ReturnNO(id self, SEL _cmd){ (void)self;(void)_cmd; return NO;}
 static NSArray<NSString*> *K2PremiumYesSelectors(void){
@@ -744,18 +831,34 @@ return @[@"isPremium",@"isPremiumUser",@"isPremiumActive",@"isPremiumAvailable",
 static NSArray<NSString*> *K2PremiumNoSelectors(void){
 return @[@"isPremiumBadgeHidden",@"isPremiumStatusExpired",@"isPremiumSubscriptionCancelled",@"isPremiumBlocked"];
 }
+// Exact known premium feature-flag keys (docs/ANALYSIS.md). v1.4.0: the
+// boolForKey: hook answers YES only for these — no substring matching.
+static NSArray<NSString*> *K2PremiumFlagKeys(void){
+return @[@"IsPremiumUnsendEnabledKey",@"IsPremiumMuteMessageEnabledKey",@"IsPremiumMessageEditEnabledKey",
+@"IsPremiumMessageEditMarkEntryEnabledKey",@"IsPremiumBackupEnabledKey",@"IsPremiumMessageSchedulingEnabledKey",
+@"IsLYPPremiumAppIconEnabledKey",@"IsLYPAgreementEnabledKey",@"IsLYPLiteEnjoyEntryEnabledKey",
+@"RawPremiumMuteMessageEnabledKey"];
+}
 static BOOL K2IsBoolGetter(Method m){
-char *t=method_copyReturnType(m); BOOL ok=(t && (t[0]=='B'||t[0]=='c')); if(t) free(t);
+char *t=method_copyReturnType(m); BOOL ok=(t && t[0]=='B'); if(t) free(t);
 return ok && method_getNumberOfArguments(m)==2;
 }
+static BOOL K2IsSystemClassName(NSString *cn){
+static NSArray<NSString*> *prefixes=nil;
+static dispatch_once_t o; dispatch_once(&o,^{ prefixes=@[@"NS",@"UI",@"CA",@"WK",@"_",@"K2",@"AV",@"MK",@"SK",@"PH",@"CL",@"CI",@"MTL",@"CF",@"OS_",@"SwiftUI",@"Combine",@"Foundation",@"UIKit"]; });
+for(NSString *pfx in prefixes) if([cn hasPrefix:pfx]) return YES;
+return NO;
+}
 static void K2HookPremiumGetters(void){
-if(!K2LYPOn()){ K2Log(@"LYP master OFF, skip premium hooks"); return;}
-NSMutableSet *yesSet=[NSMutableSet setWithArray:K2PremiumYesSelectors()];
-NSMutableSet *noSet=[NSMutableSet setWithArray:K2PremiumNoSelectors()];
+if(!K2LYPOn()){ K2Log(@"LYP master OFF, skip premium getter hooks"); return;}
+NSSet *yesSet=[NSSet setWithArray:K2PremiumYesSelectors()];
+NSSet *noSet=[NSSet setWithArray:K2PremiumNoSelectors()];
 int n=objc_getClassList(NULL,0); if(n<=0) return;
 Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
-int hookedY=0, hookedN=0;
+int hookedY=0, hookedN=0, skippedSystem=0;
 for(int i=0;i<n;i++){
+NSString *cn=NSStringFromClass(classes[i]);
+if(K2IsSystemClassName(cn)){ skippedSystem++; continue; }
 unsigned int mc=0; Method *methods=class_copyMethodList(classes[i],&mc);
 for(unsigned int j=0;j<mc;j++){
 NSString *sn=NSStringFromSelector(method_getName(methods[j]));
@@ -764,15 +867,18 @@ if(!isY &&!isN) continue;
 if(!K2IsBoolGetter(methods[j])) continue;
 method_setImplementation(methods[j], (IMP)(isY?K2ReturnYES:K2ReturnNO));
 if(isY) hookedY++; else hookedN++;
-K2Log(@"LYP hook %@.%@ -> %@", NSStringFromClass(classes[i]), sn, isY?@"YES":@"NO");
+K2Log(@"LYP hook %@.%@ -> %@", cn, sn, isY?@"YES":@"NO");
 }
 if(methods) free(methods);
 }
 free(classes);
-K2Log(@"LYP premium getter hooks: YES=%d NO=%d", hookedY, hookedN);
-NSArray *flagKeys=@[@"IsPremiumUnsendEnabledKey",@"IsPremiumMuteMessageEnabledKey",@"IsPremiumMessageEditEnabledKey",
-@"IsPremiumMessageEditMarkEntryEnabledKey",@"IsPremiumBackupEnabledKey",@"IsPremiumMessageSchedulingEnabledKey",
-@"IsLYPPremiumAppIconEnabledKey",@"IsLYPAgreementEnabledKey",@"IsLYPLiteEnjoyEntryEnabledKey"];
+K2Log(@"LYP premium getter hooks: YES=%d NO=%d (system classes skipped=%d)", hookedY, hookedN, skippedSystem);
+}
+// Separate checkpointed step (v1.4.0): flag-default writes, so a crash
+// here is distinguishable from the getter replacement above.
+static void K2ApplyPremiumFlagDefaults(void){
+if(!K2LYPOn()){ K2Log(@"LYP master OFF, skip premium flag defaults"); return;}
+NSArray *flagKeys=K2PremiumFlagKeys();
 for(NSString *k in flagKeys){ [[NSUserDefaults standardUserDefaults] setBool:YES forKey:k];}
 // RUIN: silent message goes through the Labs flag + chat.silentmessage setting.
 if(K2B(@"silentMessage", YES)) [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"LabsSilentMessageEnabledKey"];
@@ -780,16 +886,20 @@ if(K2B(@"silentMessage", YES)) [[NSUserDefaults standardUserDefaults] setBool:YE
 K2Log(@"LYP feature-flag defaults set: %lu (+silent labs=%d)", (unsigned long)flagKeys.count, K2B(@"silentMessage", YES));
 }
 
-// NSUserDefaults hook: any key containing Premium/LYP returns YES while master is ON.
+// NSUserDefaults hook (v1.4.0, crash-loop fix): exact allowlist only,
+// our own K2_ keys excluded, key type-checked, master state from the
+// cached BOOL (never re-read through defaults), re-entrancy guarded.
 @interface NSUserDefaults (K2)
 - (BOOL)k2_boolForKey:(NSString*)k;
 @end
 @implementation NSUserDefaults (K2)
 - (BOOL)k2_boolForKey:(NSString*)k{
-if(!K2SafeMode && K2LYPOn() && k && ([k containsString:@"Premium"]||[k containsString:@"LYP"])){
-if(![k containsString:@"Disabled"] && ![k containsString:@"Hidden"] && ![k containsString:@"Expired"]){
-return YES;
-}
+static _Thread_local BOOL inHook=NO;
+if(!inHook && !K2SafeMode && K2LYPCacheValid && K2LYPCached
+   && [k isKindOfClass:[NSString class]] && ![k hasPrefix:@"K2_"]
+   && [K2PremiumFlagKeys() containsObject:k]){
+    inHook=YES; K2Hit(@"lyp.boolForKey"); inHook=NO;
+    return YES;
 }
 return [self k2_boolForKey:k];
 }
@@ -841,7 +951,7 @@ static void K2HookReadUpTo(void){
 // readers, and skip the original call for destroy ops when blockUnsend is ON.
 static NSMutableDictionary<NSString*,NSValue*> *K2OrigIMPs(void){
     static NSMutableDictionary *d; static dispatch_once_t o;
-    dispatch_once(&o,^{ d=[[NSMutableDictionary alloc] init]; }); // +1 owned (no ARC)
+    dispatch_once(&o,^{ d=[[NSMutableDictionary alloc] init]; });
     return d;
 }
 static id K2Probe(id obj, NSArray<NSString*> *keys){
@@ -861,7 +971,7 @@ static NSString *K2ProbeString(id obj, NSArray<NSString*> *keys){
 // Deduped by message id and rate-limited, so history sync cannot spam.
 static NSMutableSet<NSString*> *K2NotifiedIDs(void){
     static NSMutableSet *s; static dispatch_once_t o;
-    dispatch_once(&o,^{ s=[[NSMutableSet alloc] init]; }); // +1 owned (no ARC)
+    dispatch_once(&o,^{ s=[[NSMutableSet alloc] init]; });
     return s;
 }
 static void K2MaybeLocalNotify(id arg, NSInteger type){
@@ -883,7 +993,7 @@ static void K2MaybeLocalNotify(id arg, NSInteger type){
             if(now-last<5) return;
             last=now;
             if(K2NotifiedIDs().count>500) [K2NotifiedIDs() removeAllObjects];
-            [K2NotifiedIDs() addObject:[[msgID copy] autorelease]];
+            [K2NotifiedIDs() addObject:[msgID copy]];
         }
         K2Hit(@"notify.local");
         K2Log(@"local notify: op type=%ld sender=%@ msg=%@ (body not logged)", (long)type, sender, msgID);
@@ -895,7 +1005,6 @@ static void K2MaybeLocalNotify(id arg, NSInteger type){
         [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req withCompletionHandler:^(NSError *err){
             if(err) K2Log(@"local notify failed: %@", err);
         }];
-        [content release];
     }@catch(__unused id e){}
 }
 static void K2AnalyzeOperation(id arg, BOOL *isDestroy){
@@ -1012,7 +1121,7 @@ static void K2HookByPattern(NSArray<NSString*> *selSubs, NSArray<NSString*> *cls
 // ================= View-level features =================
 static NSHashTable *K2SendButtons(void){
     static NSHashTable *t; static dispatch_once_t o;
-    dispatch_once(&o,^{ t=[[NSHashTable weakObjectsHashTable] retain]; }); // +1 owned (no ARC)
+    dispatch_once(&o,^{ t=[NSHashTable weakObjectsHashTable]; });
     return t;
 }
 static BOOL K2ConfirmPass=NO;
@@ -1296,7 +1405,7 @@ static NSString *K2FlexJSONString(id v, int depth){
     if([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]){
         if(![NSJSONSerialization isValidJSONObject:v]) return nil;
         NSData *d=[NSJSONSerialization dataWithJSONObject:v options:NSJSONWritingPrettyPrinted error:nil];
-        return d? [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease] : nil;
+        return d? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
     }
     if([v isKindOfClass:[NSData class]]){
         id parsed=[NSJSONSerialization JSONObjectWithData:v options:0 error:nil];
@@ -1598,14 +1707,12 @@ static IMP K2PendOrig=NULL;
 static NSInteger K2PendArity=0;
 static BOOL K2PendBoolArg=NO, K2PendBoolVal=NO, K2ConfirmBusy=NO;
 static void K2ConfirmClear(void){
-    // Pending refs are retained on store (no ARC); release them here.
-    [K2PendTarget release]; [K2PendA0 release]; [K2PendA1 release];
+    // Pending refs live in strong statics (ARC); clearing drops them.
     K2PendTarget=nil; K2PendA0=nil; K2PendA1=nil; K2PendSel=NULL; K2PendOrig=NULL; K2ConfirmBusy=NO;
 }
 static void K2ConfirmDispatch(void){
-    // Retain locals before Clear releases the pending refs (no ARC).
-    id t=[K2PendTarget retain]; SEL s=K2PendSel; IMP o=K2PendOrig;
-    id a0=[K2PendA0 retain], a1=[K2PendA1 retain]; NSInteger ar=K2PendArity; BOOL ba=K2PendBoolArg, bv=K2PendBoolVal;
+    id t=K2PendTarget; SEL s=K2PendSel; IMP o=K2PendOrig;
+    id a0=K2PendA0, a1=K2PendA1; NSInteger ar=K2PendArity; BOOL ba=K2PendBoolArg, bv=K2PendBoolVal;
     K2ConfirmClear();
     if(t && o){
         @try{
@@ -1614,7 +1721,6 @@ static void K2ConfirmDispatch(void){
             else ((void(*)(id,SEL,id,id))o)(t,s,a0,a1);
         }@catch(__unused id e){ K2Log(@"confirm: re-dispatch threw"); }
     }
-    [t release]; [a0 release]; [a1 release];
 }
 static void K2ConfirmCallOrig(IMP orig, id self, SEL _cmd, NSInteger arity, id a0, id a1, BOOL boolArg, BOOL boolVal){
     if(!orig) return;
@@ -1632,7 +1738,7 @@ static void K2ConfirmHandle(id self, SEL _cmd, NSInteger arity, id a0, id a1, BO
     if(!gate || !orig){ K2ConfirmCallOrig(orig, self, _cmd, arity, a0, a1, boolArg, boolVal); return; }
     @synchronized([K2Helper class]){
         if(K2ConfirmBusy){ K2Log(@"confirm %@: dropped (another confirmation pending) %@", cat, key); K2Hit(@"confirm.drop"); return; }
-        K2ConfirmBusy=YES; K2PendTarget=[self retain]; K2PendSel=_cmd; K2PendA0=[a0 retain]; K2PendA1=[a1 retain];
+        K2ConfirmBusy=YES; K2PendTarget=self; K2PendSel=_cmd; K2PendA0=a0; K2PendA1=a1;
         K2PendOrig=orig; K2PendArity=arity; K2PendBoolArg=boolArg; K2PendBoolVal=boolVal;
     }
     K2Hit([NSString stringWithFormat:@"confirm.%@.shown", cat]);
@@ -1763,7 +1869,7 @@ static NSManagedObjectContext *K2ThemeCtx=nil;
 static void K2CaptureThemeContext(id obj, NSString *src, int depth){
     if(!obj || depth>2 || K2ThemeCtx) return;
     if([obj isKindOfClass:[NSManagedObjectContext class]]){
-        K2ThemeCtx=[(NSManagedObjectContext*)obj retain]; // owned (no ARC)
+        K2ThemeCtx=(NSManagedObjectContext*)obj;
         K2Log(@"theme: captured NSManagedObjectContext via %@", src);
         K2Hit(@"theme.ctxcapture");
         return;
@@ -1942,6 +2048,7 @@ static void K2HookLoginObserve(void){
 // UIViewController viewDidAppear hook installed at stage 1).
 static void K2OnVCAppeared(UIViewController *vc){
     NSString *cn=NSStringFromClass([vc class]);
+    @try{ [[K2Helper shared] tryInstallSettingsEntry:vc]; }@catch(__unused id e){ K2Log(@"settings entry install threw in %@", cn); }
     if([cn containsString:@"Theme"]){ @try{ K2CaptureThemeContext(vc, cn, 0); }@catch(__unused id e){} }
     if([cn containsString:@"ChatViewController"]) K2ProbeMuteKeypath(vc);
     // v1.3.0 profile-image save (default OFF): in profile / image-viewer
@@ -2094,9 +2201,18 @@ static void K2DiscoverySeasonal(void){
 //     If the process dies before stage 3, the marker survives; 2 unstable
 //     launches in a row put the next launch into safe mode (settings UI
 //     only, all hooks OFF), and a stable safe-mode launch resets the count.
+static BOOL K2StepDisabled(NSString *name){
+    id dis=K2State()[@"disabledSteps"];
+    return [dis isKindOfClass:[NSArray class]] && [dis containsObject:name];
+}
 static void K2InstallInfra(void){
     K2Log(@"stage1: installing infrastructure swizzles");
-    @try{ K2Swizzle([NSUserDefaults class], @selector(boolForKey:), @selector(k2_boolForKey:)); }@catch(__unused id e){ K2Log(@"stage1: boolForKey swizzle failed"); }
+    if(K2LYPOn() && !K2StepDisabled(@"stage1-boolForKey")){
+        K2Checkpoint(@"stage1-boolForKey");
+        @try{ K2Swizzle([NSUserDefaults class], @selector(boolForKey:), @selector(k2_boolForKey:)); K2Log(@"stage1: boolForKey swizzle installed (allowlist, cached master)"); }@catch(__unused id e){ K2Log(@"stage1: boolForKey swizzle failed"); }
+    } else {
+        K2Log(@"stage1: boolForKey swizzle skipped (LYP %@)", K2LYPOn()? @"auto-disabled" : @"OFF");
+    }
     @try{ K2Swizzle([UIViewController class], @selector(viewDidAppear:), @selector(k2_viewDidAppear:)); }@catch(__unused id e){ K2Log(@"stage1: viewDidAppear swizzle failed"); }
     @try{ K2Swizzle([UIView class], @selector(didMoveToWindow), @selector(k2_didMoveToWindow)); }@catch(__unused id e){ K2Log(@"stage1: didMoveToWindow swizzle failed"); }
     @try{ K2Swizzle([UILabel class], @selector(setText:), @selector(k2_setText:)); }@catch(__unused id e){ K2Log(@"stage1: setText swizzle failed"); }
@@ -2110,6 +2226,7 @@ static void K2InstallFeatureHooks(void){
     static NSArray *steps=nil;
     if(!steps) steps=[@[
         @[@"premium getters", ^{ K2HookPremiumGetters(); }],
+        @[@"lyp flag defaults", ^{ K2ApplyPremiumFlagDefaults(); }],
         @[@"readUpTo gate", ^{ K2HookReadUpTo(); }],
         @[@"read-hide pattern", ^{ K2HookByPattern(@[@"markAsRead"], @[@"messaging",@"chat"], @"read-hide", @"hideReadReceipt"); }],
         @[@"operation observer", ^{ K2HookOperationObserver(); }],
@@ -2124,13 +2241,14 @@ static void K2InstallFeatureHooks(void){
         @[@"discovery log", ^{ K2DiscoveryLog(); }],
         @[@"discovery log (v1.2.0 targets)", ^{ K2DiscoveryLog120(); }],
         @[@"seasonal discovery (v1.3.0, opt-in)", ^{ K2DiscoverySeasonal(); }],
-    ] retain];
+    ];
     K2Log(@"stage2: installing %lu feature hooks (dispersed 0.25s apart, checkpointed)", (unsigned long)steps.count);
     for(NSUInteger i=0;i<steps.count;i++){
         NSString *name=steps[i][0];
         void (^body)(void)=steps[i][1];
         BOOL last=(i==steps.count-1);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(i*0.25*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if(K2StepDisabled(name)){ K2Log(@"stage2: step auto-disabled after previous crash, skipped: %@", name); if(last){ K2Checkpoint(@"ALL_DONE"); } return; }
             K2Checkpoint(name);
             @try{ K2Log(@"stage2: installing hook: %@", name); body(); }
             @catch(__unused id e){ K2Log(@"stage2: %@ hook error", name); }
@@ -2145,6 +2263,7 @@ __attribute__((constructor)) static void K2Init(void){
     @autoreleasepool{
         // --- stage 0: files first, before any hook or swizzle ---
         K2BootstrapFiles();
+        K2RefreshLYPCache(); // plain BOOL for the boolForKey hook; no defaults reads inside it
         // --- launch guard / safe mode ---
         NSMutableDictionary *st=K2State();
         BOOL prevInProgress=[st[@"inProgress"] boolValue];
@@ -2159,6 +2278,24 @@ __attribute__((constructor)) static void K2Init(void){
         // checkpoint so this launch's progress is tracked from stage 0.
         NSString *prevHook=K2ReadCheckpoint();
         K2Log(@"previous launch last_hook checkpoint: %@", prevHook.length? prevHook : @"(none)");
+        // v1.4.0 crash-loop breaker: if the previous launch died during a
+        // named step, auto-disable just that step (LYP: persist master
+        // OFF) so this launch recovers with saved settings intact. The
+        // user can re-enable from settings.
+        if(prevInProgress && prevHook.length &&
+           ![prevHook isEqualToString:@"ALL_DONE"] && ![prevHook isEqualToString:@"SAFE_MODE"] &&
+           ![prevHook isEqualToString:@"stage0"] && ![prevHook isEqualToString:@"stage1-done"]){
+            NSMutableDictionary *st2=K2State();
+            NSMutableArray *dis=[st2[@"disabledSteps"] mutableCopy] ?: [NSMutableArray array];
+            if(![dis containsObject:prevHook]) [dis addObject:prevHook];
+            st2[@"disabledSteps"]=dis; K2StateSave(st2);
+            K2Log(@"crash-loop breaker: previous launch died during '%@' — step auto-disabled", prevHook);
+            if([prevHook isEqualToString:@"premium getters"] || [prevHook isEqualToString:@"lyp flag defaults"] || [prevHook isEqualToString:@"stage1-boolForKey"]){
+                K2S(@"lypMaster", NO); [[NSUserDefaults standardUserDefaults] synchronize];
+                K2RefreshLYPCache();
+                K2Log(@"crash-loop breaker: LYP master persisted OFF for recovery (re-enable in settings)");
+            }
+        }
         K2Checkpoint(K2SafeMode? @"SAFE_MODE" : @"stage0");
         if(K2SafeMode) K2Log(@"SAFE MODE: all hooks will be skipped this launch (settings UI only). A stable launch resets this.");
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note){
