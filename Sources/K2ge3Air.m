@@ -221,6 +221,7 @@ static BOOL K2IsMID(NSString *s){
 
 // ================= safe mode (launch guard) =================
 static BOOL K2SafeMode=NO;
+static void K2RefreshLYPCache(void); // defined in the LYP section
 static NSString *K2StatePath(void){ return [K2DataDir() stringByAppendingPathComponent:@"state.plist"]; }
 static NSMutableDictionary *K2State(void){
     NSDictionary *d=[NSDictionary dictionaryWithContentsOfFile:K2StatePath()];
@@ -854,7 +855,7 @@ if(!K2LYPOn()){ K2Log(@"LYP master OFF, skip premium getter hooks"); return;}
 NSSet *yesSet=[NSSet setWithArray:K2PremiumYesSelectors()];
 NSSet *noSet=[NSSet setWithArray:K2PremiumNoSelectors()];
 int n=objc_getClassList(NULL,0); if(n<=0) return;
-Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
 int hookedY=0, hookedN=0, skippedSystem=0;
 for(int i=0;i<n;i++){
 NSString *cn=NSStringFromClass(classes[i]);
@@ -928,7 +929,7 @@ static void K2HookReadUpTo(void){
     if(!K2B(@"hideReadReceipt", YES)){ K2Log(@"hideRead OFF, skip readUpTo hook"); return; }
     SEL sel=NSSelectorFromString(@"readUpToMessage:inRoom:completion:");
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int hooked=0;
     for(int i=0;i<n;i++){
         Method m=class_getInstanceMethod(classes[i], sel);
@@ -1062,7 +1063,7 @@ static void K2HookOperationObserver(void){
         }];
     }
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int wrapped=0;
     for(int i=0;i<n && wrapped<12;i++){
         NSString *cn=NSStringFromClass(classes[i]);
@@ -1094,7 +1095,7 @@ static void K2Noop1(id self, SEL _cmd, id a){ (void)a; K2Noop0(self,_cmd); }
 static void K2HookByPattern(NSArray<NSString*> *selSubs, NSArray<NSString*> *clsSubs, NSString *label, NSString *gateKey){
     if(!K2B(gateKey, YES)) return;
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int hooked=0;
     for(int i=0;i<n && hooked<32;i++){
         NSString *cn=NSStringFromClass(classes[i]); NSString *low=[cn lowercaseString];
@@ -1563,7 +1564,7 @@ static void K2HookAge(void){
     if(!K2B(@"bypassAge", NO)){ K2Log(@"bypassAge OFF, skip"); return; }
     SEL sel=NSSelectorFromString(@"ageVerificationIsNecessary");
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int hooked=0;
     for(int i=0;i<n;i++){
         Method m=class_getInstanceMethod(classes[i], sel);
@@ -1622,7 +1623,7 @@ static BOOL K2IsSecondaryImpl(id self, SEL _cmd){
 static void K2HookSecondary(void){
     if(!K2B(@"ipadLogin", NO)){ K2Log(@"ipadLogin OFF, skip secondary hook"); return; }
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int hooked=0;
     for(int i=0;i<n;i++){
         unsigned int mc=0; Method *methods=class_copyMethodList(classes[i],&mc);
@@ -1652,7 +1653,7 @@ static void K2DiscoveryLog(void){
     K2DumpClassMethods(@"ChatMarkAsReadController");
     NSArray *keys=@[@"theme",@"sticker",@"applyTheme",@"downloadTheme"];
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int found=0;
     for(int i=0;i<n && found<40;i++){
         unsigned int mc=0; Method *methods=class_copyMethodList(classes[i],&mc);
@@ -1772,7 +1773,7 @@ static void K2HookConfirmations(void){
     if(!K2B(@"confirmCall",NO) && !K2B(@"confirmCamera",NO) && !K2B(@"confirmEndCall",NO)){ K2Log(@"confirm call/camera/end: all OFF, skip"); return; }
     NSArray<NSString*> *cands=@[@"didTapStartFreeCall:",@"didTapStartVideoCall:",@"startAudioCall:",@"startVideoCall:",@"turnOnCamera:",@"disconnect:",@"disconnect:forEvent:"];
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int installed=0;
     for(int i=0;i<n;i++){
         NSString *cn=NSStringFromClass(classes[i]); NSString *low=[cn lowercaseString];
@@ -1830,7 +1831,7 @@ static void K2HookMuteSend(void){
     [[NSUserDefaults standardUserDefaults] synchronize];
     SEL sel=NSSelectorFromString(@"isMuteSupported");
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int hooked=0;
     for(int i=0;i<n;i++){
         Method m=class_getInstanceMethod(classes[i], sel);
@@ -1962,7 +1963,7 @@ static void K2ThemeApplyWrap(id self, SEL _cmd, id arg){
 }
 static void K2HookThemeObserve(void){
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int hooked=0;
     for(NSString *ss in @[@"didApplyPackage:",@"didFailToApplyPackage:"]){
         SEL sel=NSSelectorFromString(ss);
@@ -2006,7 +2007,7 @@ static void K2HookLoginObserve(void){
     if(!K2B(@"ipadLogin", NO)){ K2Log(@"login observe: ipadLogin OFF, skip"); return; }
     NSArray<NSString*> *names=@[@"showPrimaryDeviceLoginButtonPressed",@"showQRCodeLoginButtonPressed",@"showPrimaryDeviceLoginButtonPressed:",@"showQRCodeLoginButtonPressed:"];
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     int hooked=0;
     for(int i=0;i<n;i++){
         NSString *cn=NSStringFromClass(classes[i]);
@@ -2128,7 +2129,7 @@ static void K2OnVCAppeared(UIViewController *vc){
 static void K2DiscoveryLog120(void){
     NSArray<NSString*> *subs=@[@"ChatEffect",@"SendButtonLongPress",@"NCXFreeCall",@"NCXGroupCall"];
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     for(NSString *sub in subs){
         int logged=0;
         for(int i=0;i<n && logged<12;i++){
@@ -2155,7 +2156,7 @@ static void K2DiscoverySeasonal(void){
     if(!K2B(@"seasonalDiscovery", NO)){ K2Log(@"seasonal discovery OFF, skip"); return; }
     NSArray<NSString*> *subs=@[@"ChatEffect",@"AnimationBackgroundEffect",@"EventEffect"];
     int n=objc_getClassList(NULL,0); if(n<=0) return;
-    Class *classes=malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
+    Class *classes=(Class*)malloc(sizeof(Class)*(unsigned)n); objc_getClassList(classes,n);
     for(NSString *sub in subs){
         int logged=0;
         for(int i=0;i<n && logged<12;i++){
@@ -2224,7 +2225,7 @@ static void K2InstallFeatureHooks(void){
     // synchronous checkpoint (Documents/LINEMod/last_hook.txt) written
     // before each hook, so a crash during stage 2 names the exact hook.
     static NSArray *steps=nil;
-    if(!steps) steps=[@[
+    if(!steps) steps=@[
         @[@"premium getters", ^{ K2HookPremiumGetters(); }],
         @[@"lyp flag defaults", ^{ K2ApplyPremiumFlagDefaults(); }],
         @[@"readUpTo gate", ^{ K2HookReadUpTo(); }],
