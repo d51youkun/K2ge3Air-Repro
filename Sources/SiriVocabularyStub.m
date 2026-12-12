@@ -32,6 +32,18 @@
 // fail with a generic error. So only the two version keys, only for
 // the LINE bundle, are answered with the real values in-process. The
 // file on disk is untouched.
+//
+// Two chat-screen repairs ride along:
+// - The composer send button can end up hidden/invisible (the host
+//   tweak's hide-voice-input hook targets the same input-bar button
+//   class, and on this app version its kind check can catch the send
+//   button too; a partially applied theme can also leave it without
+//   an image). A lightweight guardian keeps send-labelled input-bar
+//   buttons visible, bypassing subclass setHidden: overrides.
+// - Downloaded theme backgrounds are applied by the host tweak only
+//   when its "apply theme background (phone size only)" setting is
+//   on. It is switched on once so a downloaded theme's background
+//   shows in chats; the user can turn it back off afterwards.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -613,6 +625,113 @@ static void InstallPrimaryLoginPinning(void) {
     });
 }
 
+#pragma mark - Chat screen repairs
+
+static NSString *const kThemeBackgroundPhoneKey = @"RUINInterfaceThemeBackgroundPhone";
+static NSString *const kThemeBackgroundForcedMarker = @"StubThemeBackgroundForced546";
+
+static void EnableThemeBackgroundOnce(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults boolForKey:kThemeBackgroundForcedMarker]) {
+        return;
+    }
+    [defaults setBool:YES forKey:kThemeBackgroundPhoneKey];
+    [defaults setBool:YES forKey:kThemeBackgroundForcedMarker];
+    NSLog(@"[SiriVocabularyStub] theme background setting enabled");
+}
+
+static BOOL IsSendButtonLabel(NSString *text) {
+    if (text.length == 0) return NO;
+    return [text containsString:@"送信"] ||
+           [text isEqualToString:@"Send"] ||
+           [text containsString:@"Send message"];
+}
+
+static BOOL IsVoiceButtonLabel(NSString *text) {
+    if (text.length == 0) return NO;
+    return [text containsString:@"音声"] ||
+           [text containsString:@"ボイス"] ||
+           [text containsString:@"マイク"] ||
+           [text containsString:@"Voice"] ||
+           [text containsString:@"Microphone"];
+}
+
+static BOOL IsInputBarButton(UIView *view) {
+    NSString *name = NSStringFromClass([view class]);
+    return [name hasSuffix:@"ChatInputBarButton"];
+}
+
+static void ForceViewVisible(UIView *view) {
+    // Call UIView's own implementations directly so a subclass
+    // setHidden:/setAlpha: override cannot re-hide the button.
+    typedef void (*SetHiddenIMP)(id, SEL, BOOL);
+    typedef void (*SetAlphaIMP)(id, SEL, CGFloat);
+    SetHiddenIMP setHidden = (SetHiddenIMP)class_getMethodImplementation(
+        [UIView class], @selector(setHidden:));
+    SetAlphaIMP setAlpha = (SetAlphaIMP)class_getMethodImplementation(
+        [UIView class], @selector(setAlpha:));
+    if (setHidden != NULL) setHidden(view, @selector(setHidden:), NO);
+    if (setAlpha != NULL) setAlpha(view, @selector(setAlpha:), 1.0);
+    view.userInteractionEnabled = YES;
+}
+
+static void RepairSendButtonsInView(UIView *view, UIWindow *window) {
+    for (UIView *sub in [view.subviews copy]) {
+        if ([sub isKindOfClass:[UIButton class]]) {
+            UIButton *button = (UIButton *)sub;
+            NSString *label = button.accessibilityLabel ?: @"";
+            NSString *title = button.currentTitle ?: @"";
+            BOOL sendLabelled = IsSendButtonLabel(label) ||
+                                IsSendButtonLabel(title);
+            BOOL inputBarButton = IsInputBarButton(button);
+            CGRect frameInWindow = [button convertRect:button.bounds
+                                                toView:window];
+            BOOL nearBottom = CGRectGetMaxY(frameInWindow) >
+                              window.bounds.size.height - 160.0;
+            BOOL rightSide = CGRectGetMidX(frameInWindow) >
+                             window.bounds.size.width * 0.45;
+            if (sendLabelled ||
+                (inputBarButton && nearBottom && rightSide &&
+                 !IsVoiceButtonLabel(label) &&
+                 (button.hidden || button.alpha < 0.05))) {
+                if (button.hidden || button.alpha < 0.05) {
+                    ForceViewVisible(button);
+                    NSLog(@"[SiriVocabularyStub] send button restored (label=%@)",
+                          label);
+                }
+                if (sendLabelled && button.currentImage == nil &&
+                    button.currentTitle.length == 0) {
+                    UIImage *image = [UIImage systemImageNamed:@"paperplane.fill"];
+                    if (image != nil) {
+                        [button setImage:image forState:UIControlStateNormal];
+                        NSLog(@"[SiriVocabularyStub] send button image restored");
+                    }
+                }
+            }
+        }
+        RepairSendButtonsInView(sub, window);
+    }
+}
+
+static void StartSendButtonGuardian(void) {
+    static dispatch_once_t onceToken;
+    static dispatch_source_t timer = NULL;
+    dispatch_once(&onceToken, ^{
+        timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                       dispatch_get_main_queue());
+        dispatch_source_set_timer(timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                                  NSEC_PER_SEC, NSEC_PER_SEC / 2);
+        dispatch_source_set_event_handler(timer, ^{
+            for (UIWindow *window in UIApplication.sharedApplication.windows) {
+                if (window.hidden || window.alpha < 0.05) continue;
+                RepairSendButtonsInView(window, window);
+            }
+        });
+        dispatch_resume(timer);
+    });
+}
+
 static void SiriVocabularyStubImageAdded(const struct mach_header *header, intptr_t slide) {
     (void)header;
     (void)slide;
@@ -634,6 +753,7 @@ static void SiriVocabularyStubImageAdded(const struct mach_header *header, intpt
 @implementation SiriVocabularyStubLoader
 + (void)load {
     InstallVersionHooks();
+    EnableThemeBackgroundOnce();
 }
 @end
 
@@ -646,6 +766,8 @@ static void SiriVocabularyStubInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         InstallVersionHooks();
         InstallPrimaryLoginPinning();
+        EnableThemeBackgroundOnce();
+        StartSendButtonGuardian();
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
