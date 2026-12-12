@@ -22,7 +22,7 @@ jobs:
       - name: Build dylib
         run: |
           chmod +x build.sh
-          ./build.sh > build.log 2>&1 || { tail -20 build.log | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
+          ./build.sh > build.log 2>&1 || { grep -A6 "Undefined symbols" build.log | head -20 | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
           ls -lh K2ge3Air.dylib
       - name: Download base IPA
         if: ${{ inputs.ipa_url != '' }}
