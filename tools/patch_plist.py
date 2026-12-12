@@ -9,19 +9,10 @@
    this, the folder exists in the sandbox but the user cannot retrieve
    the log.
 
-2. Duplicate-install bundle ID (v1.1.2+), main app + app extensions:
-   append "2" to the main bundle ID (jp.naver.line -> jp.naver.line2)
-   so the modded build can be installed alongside the stock app.
-   Every *.appex under PlugIns/ (and Extensions/, if present) whose
-   CFBundleIdentifier starts with the old main ID gets the same prefix
-   swap, and keys that reference a bundle ID by name
-   (CFBundleIdentifier, WKCompanionAppBundleIdentifier,
-   WKWatchKitAppBundleIdentifier, ...) follow the same rule, including
-   inside nested dicts such as NSExtension.
-   Deliberately NOT touched: app-group IDs (group.*) and keychain
-   related values -- they do not live under *BundleIdentifier keys and
-   rewriting them inconsistently between host and extensions would
-   break host/extension sharing; the signing tool owns that layer.
+2. Bundle ID is left untouched (v1.4.0+, user direction 2026-12-12:
+   keep the stock jp.naver.line, no "2" suffix). Extension IDs also
+   stay stock. Earlier builds (v1.1.2-v1.3.0) appended "2"; that step
+   was removed, so this script now only sets the file-sharing keys.
 
 Works on XML and binary plists (plistlib); output keeps the input format.
 Usage: patch_plist.py <path to the .app's Info.plist>
@@ -82,30 +73,9 @@ def main(path):
         info[k] = v
         print(f"{k}: {old!r} -> {v!r}")
 
-    old_id = info.get("CFBundleIdentifier")
-    if not old_id:
-        print("error: main Info.plist has no CFBundleIdentifier"); sys.exit(1)
-    if old_id.endswith(ID_SUFFIX):
-        new_id = old_id
-        print(f"CFBundleIdentifier already suffixed: {old_id} (left as is)")
-    else:
-        new_id = old_id + ID_SUFFIX
-    print(f"main bundle ID: {old_id} -> {new_id}")
-    rewrite_refs(info, old_id, new_id, os.path.basename(path))
+    print(f"CFBundleIdentifier left as stock: {info.get('CFBundleIdentifier')}")
     save_plist(path, info, fmt)
     print(f"patched {path}")
-
-    appex_plists = sorted(
-        glob.glob(os.path.join(app_dir, "PlugIns", "*.appex", "Info.plist"))
-        + glob.glob(os.path.join(app_dir, "Extensions", "*.appex", "Info.plist"))
-    )
-    print(f"app extensions found: {len(appex_plists)}")
-    for appex_path in appex_plists:
-        ainfo, afmt = load_plist(appex_path)
-        label = os.path.relpath(appex_path, app_dir)
-        rewrite_refs(ainfo, old_id, new_id, label)
-        save_plist(appex_path, ainfo, afmt)
-        print(f"patched {label} (CFBundleIdentifier: {ainfo.get('CFBundleIdentifier')})")
 
 
 if __name__ == "__main__":
