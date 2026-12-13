@@ -55,9 +55,21 @@
 // guard + exact allowlist), which is the lesson from an earlier
 // infinite-recursion crash loop in a sibling tweak. Kill switch:
 // set StubLYPDisabled=YES in defaults and relaunch.
+//
+// Voice/video calls can fail immediately with a microphone/speaker
+// error (N1) inside a LiveContainer-style host: TCC grants belong to
+// the host process, not the guest, and the call flow may never get a
+// permission prompt of its own (or the host was denied earlier for a
+// different guest). The guest and host Info.plists both declare the
+// microphone/camera usage descriptions, so the fix here is to ask
+// explicitly once at launch while the UI is visible, log the
+// resulting authorization states, and if access is denied, point the
+// user at the host app's Settings page (the grant lives there, not
+// under the guest's name).
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
@@ -989,6 +1001,146 @@ static void LYPInstall(void) {
     }
 }
 
+#pragma mark - Call permission priming
+
+static NSString *const kCallPermissionGuidanceMarker =
+    @"StubCallPermissionGuidanceShown548";
+
+static UIViewController *StubTopViewController(void) {
+    UIWindow *keyWindow = nil;
+    for (UIWindow *window in UIApplication.sharedApplication.windows) {
+        if (window.isKeyWindow) {
+            keyWindow = window;
+            break;
+        }
+    }
+    if (keyWindow == nil) {
+        keyWindow = UIApplication.sharedApplication.windows.firstObject;
+    }
+    UIViewController *vc = keyWindow.rootViewController;
+    while (vc.presentedViewController != nil) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+static void ShowCallPermissionGuidanceIfNeeded(BOOL micGranted,
+                                               BOOL cameraGranted) {
+    if (micGranted && cameraGranted) {
+        return;
+    }
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults boolForKey:kCallPermissionGuidanceMarker]) {
+        return;
+    }
+    [defaults setBool:YES forKey:kCallPermissionGuidanceMarker];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *top = StubTopViewController();
+        if (top == nil || top.view.window == nil) {
+            return;
+        }
+        NSString *message =
+            @"音声・ビデオ通話にはマイクとカメラの許可が必要です。"
+            @"このアプリはホストアプリ（AppNext）の中で動いているため、"
+            @"許可はLINEではなくAppNext側に付きます。"
+            @"設定 → AppNext → マイク／カメラをオンにしてから、"
+            @"もう一度通話を試してください。";
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"通話の許可が必要です"
+                             message:message
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:@"設定を開く"
+                      style:UIAlertActionStyleDefault
+                    handler:^(__unused UIAlertAction *action) {
+                        NSURL *url = [NSURL URLWithString:
+                            UIApplicationOpenSettingsURLString];
+                        if (url != nil) {
+                            [UIApplication.sharedApplication
+                                openURL:url
+                                options:@{}
+                                completionHandler:nil];
+                        }
+                    }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:@"あとで"
+                      style:UIAlertActionStyleCancel
+                    handler:nil]];
+        [top presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+static void RequestCameraPermissionThenGuide(BOOL micGranted) {
+    AVAuthorizationStatus status =
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    NSLog(@"[SiriVocabularyStub] camera authorization status=%ld",
+          (long)status);
+    if (status == AVAuthorizationStatusNotDetermined) {
+        [AVCaptureDevice
+            requestAccessForMediaType:AVMediaTypeVideo
+                    completionHandler:^(BOOL granted) {
+                        NSLog(@"[SiriVocabularyStub] camera request "
+                              @"granted=%d", granted);
+                        ShowCallPermissionGuidanceIfNeeded(micGranted,
+                                                           granted);
+                    }];
+    } else {
+        ShowCallPermissionGuidanceIfNeeded(
+            micGranted, status == AVAuthorizationStatusAuthorized);
+    }
+}
+
+static void PrimeCallPermissions(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW,
+                          (int64_t)(2.5 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+                if (UIApplication.sharedApplication.applicationState !=
+                    UIApplicationStateActive) {
+                    return;
+                }
+                // AVAudioApplication is the iOS 17+ record-permission
+                // API; fall back to AVAudioSession on older systems.
+                // Neither touches the audio session category, so the
+                // app's own call setup stays in charge.
+                Class appClass = NSClassFromString(@"AVAudioApplication");
+                SEL requestSelector =
+                    NSSelectorFromString(
+                        @"requestRecordPermissionWithCompletionHandler:");
+                if (appClass != Nil &&
+                    [appClass respondsToSelector:requestSelector]) {
+                    typedef void (*RequestIMP)(id, SEL,
+                                               void (^)(BOOL));
+                    RequestIMP request =
+                        (RequestIMP)[appClass
+                            methodForSelector:requestSelector];
+                    NSLog(@"[SiriVocabularyStub] requesting microphone "
+                          @"permission (AVAudioApplication)");
+                    request(appClass, requestSelector, ^(BOOL granted) {
+                        NSLog(@"[SiriVocabularyStub] microphone request "
+                              @"granted=%d", granted);
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            RequestCameraPermissionThenGuide(granted);
+                        });
+                    });
+                } else {
+                    NSLog(@"[SiriVocabularyStub] requesting microphone "
+                          @"permission (AVAudioSession)");
+                    [[AVAudioSession sharedInstance]
+                        requestRecordPermission:^(BOOL granted) {
+                            NSLog(@"[SiriVocabularyStub] microphone "
+                                  @"request granted=%d", granted);
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                RequestCameraPermissionThenGuide(granted);
+                            });
+                        }];
+                }
+            });
+    });
+}
+
 static void SiriVocabularyStubImageAdded(const struct mach_header *header, intptr_t slide) {
     (void)header;
     (void)slide;
@@ -1030,6 +1182,7 @@ static void SiriVocabularyStubInit(void) {
         InstallPrimaryLoginPinning();
         EnableThemeBackgroundOnce();
         StartSendButtonGuardian();
+        PrimeCallPermissions();
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
