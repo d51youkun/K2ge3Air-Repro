@@ -1,5 +1,41 @@
 # 変更履歴
 
+## RUIN 0.5.4.10 (2026-12-19) — ログ書き出し追加
+
+0.5.4.9実機報告「変わってない」（絵文字／編集／サブプロフィール／
+痕跡なし取消の変化が見えない）の切り分け用に、スタブへログ書き出し
+を追加。RUIN dylib無改変、ゲート自体は0.5.4.9から変更なし。
+
+- スタブのゲートヒットをメモリ上で記録：YES/NOゲッターは
+  セレクタ×クラス別、isSilentUnsend、boolForKey:/integerForKey:
+  allowlistキーのヒット回数（integerは最終の元値→返却値も）。
+  フック設置結果（スキャン回数、累計フック数、セレクタごとの
+  フック先クラス）も記録。直近イベント（初回ヒット・設置・
+  書き出し）のリングバッファ付き。ヒット記録はmutex＋辞書のみで
+  ファイルI/O・NSUserDefaults・NSLogを踏まない。
+- Documents/LINE-log-export.txt へ自動書き出し（起動+2秒/+10秒、
+  以後30秒ごと、resign active / became active時）。内容：日時、
+  スタブ版、ディスク上Info.plistの実バージョン（申告差し替えを
+  迂回して読むので入っている版が証明できる）、端末/iOS、スタブ
+  状態（LYP/サイレント取消/ログのキルスイッチ状態、フック設置
+  有無、bool/integer総呼び出し数）、ゲートヒット全件（0回も明記）、
+  直近イベント、RUIN*/Stub*のNSUserDefaults値（token/password/
+  secret/auth等を含むキーは値マスク）、Documents再帰一覧
+  （上限2000件、超過は明記）、小さいテキスト/ログ系ファイルの
+  内容添付（1件64KB・合計512KB上限、秘密行マスク、sqlite等
+  バイナリは一覧のみ）。
+- シェイクで書き出し＋共有シート表示（UIWindow motionEnded:
+  ラップ、元の実装を先に呼ぶ、iPad用ポップオーバーアンカー付き）。
+- NSLog全捕捉は入れていない（不安定化回避）。記録はスタブの
+  イベントのみ。
+- キルスイッチ：StubLogExportDisabled=YES。
+- IPA: LINE-RUIN-0.5.4.10-unsigned.ipa（184,846,123バイト、
+  https://d.kuku.lu/r3tzvtexf、SHA256 3ff86909…f94）。Bundle ID
+  純正 jp.naver.line、拡張8個も純正ID、内部バージョン0.5.4.10
+  （プロセス内申告26.19.0）、RUIN無改変、注入2件、
+  verify_ruin_ipa.py全項目OK。アプリソースも0.5.4.10へ差し替え、
+  apps.json実取得確認済み。実機未確認。
+
 ## RUIN 0.5.4.9 (2026-12-19) — 絵文字／編集／サブプロフィール／痕跡なし取消のゲート追加
 
 RUIN入りLINE（公式RUIN-0.5.4 dylib無改変＋SiriVocabularyStub）の
