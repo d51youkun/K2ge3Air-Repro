@@ -1498,8 +1498,10 @@ static void StubLogAppendSelectorSection(
 static NSString *StubLogBuildReport(NSString *reason) {
     // Snapshot the recording state, then build outside the mutex.
     pthread_mutex_lock(&gLogMutex);
-    NSDictionary *counters = [gLogCounters copy] ?: @{};
-    NSDictionary *lastValues = [gLogLastValues copy] ?: @{};
+    NSDictionary<NSString *, NSNumber *> *counters =
+        [gLogCounters copy] ?: @{};
+    NSDictionary<NSString *, NSString *> *lastValues =
+        [gLogLastValues copy] ?: @{};
     NSMutableDictionary *hookedCopy = [NSMutableDictionary dictionary];
     for (NSString *key in gLogHookedClasses) {
         hookedCopy[key] = [gLogHookedClasses[key] copy];
