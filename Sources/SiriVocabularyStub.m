@@ -58,6 +58,19 @@
 // set StubLYPDisabled=YES in defaults and relaunch (all gates), or
 // StubSilentUnsendDisabled=YES (silent unsend only).
 //
+// Log export (0.5.4.10): the stub records its own gate hits in
+// memory (per-selector/per-class counters, boolForKey:/integerForKey:
+// allowlist hits, isSilentUnsend hits, hook-install results) plus a
+// timestamped ring buffer of first-hit/install events, and writes a
+// plain-text report to Documents/LINE-log-export.txt shortly after
+// launch, every 30 seconds, and when the app resigns active. The
+// report also lists RUIN*/Stub* defaults (secret-looking values
+// masked), a recursive Documents listing, and the contents of small
+// text/log files found there. A shake gesture exports and opens the
+// share sheet. NSLog itself is NOT captured (hooking it risks
+// destabilising the host); only stub events are recorded. Kill
+// switch: StubLogExportDisabled=YES in defaults and relaunch.
+//
 // Voice/video calls can fail immediately with a microphone/speaker
 // error (N1) inside a LiveContainer-style host: TCC grants belong to
 // the host process, not the guest, and the call flow may never get a
@@ -77,6 +90,176 @@
 #import <mach-o/dyld.h>
 #import <stdatomic.h>
 #import <pthread.h>
+
+#pragma mark - Log export: recording (0.5.4.10)
+
+// Recording is deliberately boring: one mutex, two collections, no
+// file I/O, no NSUserDefaults, no NSLog from inside the record path,
+// so a gate hit can never recurse or block on disk. Events are only
+// appended for first hits and install/export milestones, so the ring
+// buffer stays a timeline instead of a flood.
+static NSString *const kStubVersion = @"0.5.4.10";
+static NSString *const kStubLogFileName = @"LINE-log-export.txt";
+
+static atomic_bool gLogExportEnabled = true;
+static atomic_bool gLogExportStateLoaded = false;
+static NSDate *gStubLaunchDate = nil;
+
+static pthread_mutex_t gLogMutex = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString *, NSNumber *> *gLogCounters = nil;
+static NSMutableDictionary<NSString *, NSString *> *gLogLastValues = nil;
+static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *>
+    *gLogHookedClasses = nil;
+static NSMutableArray<NSString *> *gLogEvents = nil;
+static const NSUInteger kLogEventCapacity = 300;
+
+// Hook-install statistics, filled by the LYP getter scan.
+static atomic_int gLogGetterScanCount = 0;
+static atomic_int gLogHookedYesTotal = 0;
+static atomic_int gLogHookedNoTotal = 0;
+static atomic_int gLogHookedSilentTotal = 0;
+static atomic_int gLogExcludedClassCount = 0;
+static atomic_long gLogBoolForKeyTotal = 0;
+static atomic_long gLogIntegerForKeyTotal = 0;
+
+static BOOL StubLogEnabled(void) {
+    return atomic_load(&gLogExportEnabled);
+}
+
+static void StubLogLoadState(void) {
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&gLogExportStateLoaded,
+                                        &expected, true)) {
+        return;
+    }
+    if (gStubLaunchDate == nil) {
+        gStubLaunchDate = [NSDate date];
+    }
+    // objectForKey: only, same rule as every other kill switch here.
+    id v = [[NSUserDefaults standardUserDefaults]
+        objectForKey:@"StubLogExportDisabled"];
+    if ([v isKindOfClass:[NSNumber class]] && [v boolValue]) {
+        atomic_store(&gLogExportEnabled, false);
+    }
+}
+
+static NSString *StubLogTimestamp(NSDate *date) {
+    static NSDateFormatter *formatter = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        formatter = [[NSDateFormatter alloc] init];
+        formatter.locale =
+            [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        formatter.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS ZZZ";
+    });
+    // NSDateFormatter is not thread-safe for concurrent formatting on
+    // old systems; callers either hold gLogMutex or accept the lock
+    // taken here. Export builds its header outside the mutex, so
+    // take it here too (recursive use is avoided by the Locked
+    // variant below).
+    pthread_mutex_lock(&gLogMutex);
+    NSString *result = [formatter stringFromDate:date];
+    pthread_mutex_unlock(&gLogMutex);
+    return result;
+}
+
+// Caller must hold gLogMutex.
+static void StubLogAppendEventLocked(NSString *event) {
+    if (gLogEvents == nil) {
+        gLogEvents = [NSMutableArray array];
+    }
+    static NSDateFormatter *formatter = nil;
+    if (formatter == nil) {
+        formatter = [[NSDateFormatter alloc] init];
+        formatter.locale =
+            [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        formatter.dateFormat = @"HH:mm:ss.SSS";
+    }
+    [gLogEvents addObject:[NSString stringWithFormat:@"[%@] %@",
+        [formatter stringFromDate:[NSDate date]], event]];
+    while (gLogEvents.count > kLogEventCapacity) {
+        [gLogEvents removeObjectAtIndex:0];
+    }
+}
+
+static void StubLogEvent(NSString *event) {
+    if (!StubLogEnabled() || event.length == 0) {
+        return;
+    }
+    pthread_mutex_lock(&gLogMutex);
+    StubLogAppendEventLocked(event);
+    pthread_mutex_unlock(&gLogMutex);
+}
+
+// category: Y (YES getter), N (NO getter), S (isSilentUnsend),
+// B (boolForKey: allowlist), I (integerForKey: allowlist).
+static void StubLogRecordHit(NSString *category, NSString *name,
+                             NSString *className,
+                             NSString *lastValue) {
+    if (!StubLogEnabled() || name.length == 0) {
+        return;
+    }
+    NSString *key = className.length > 0
+        ? [NSString stringWithFormat:@"%@|%@|%@", category, name,
+                                     className]
+        : [NSString stringWithFormat:@"%@|%@", category, name];
+    pthread_mutex_lock(&gLogMutex);
+    if (gLogCounters == nil) {
+        gLogCounters = [NSMutableDictionary dictionary];
+    }
+    long count = gLogCounters[key].longValue + 1;
+    gLogCounters[key] = @(count);
+    if (lastValue != nil) {
+        if (gLogLastValues == nil) {
+            gLogLastValues = [NSMutableDictionary dictionary];
+        }
+        gLogLastValues[key] = lastValue;
+    }
+    if (count == 1) {
+        StubLogAppendEventLocked([NSString stringWithFormat:
+            @"first hit %@ %@%@",
+            category, name,
+            className.length > 0
+                ? [NSString stringWithFormat:@" on %@", className]
+                : @""]);
+    }
+    pthread_mutex_unlock(&gLogMutex);
+}
+
+static void StubLogRecordHookedClass(NSString *selectorName,
+                                     NSString *className) {
+    if (!StubLogEnabled() || selectorName.length == 0 ||
+        className.length == 0) {
+        return;
+    }
+    pthread_mutex_lock(&gLogMutex);
+    if (gLogHookedClasses == nil) {
+        gLogHookedClasses = [NSMutableDictionary dictionary];
+    }
+    NSMutableSet<NSString *> *set = gLogHookedClasses[selectorName];
+    if (set == nil) {
+        set = [NSMutableSet set];
+        gLogHookedClasses[selectorName] = set;
+    }
+    if (set.count < 64) {
+        [set addObject:className];
+    }
+    pthread_mutex_unlock(&gLogMutex);
+}
+
+static NSString *StubLogClassNameForSelf(id self) {
+    if (self == nil) {
+        return @"(nil)";
+    }
+    const char *name = class_getName(object_getClass(self));
+    return name != NULL ? [NSString stringWithUTF8String:name]
+                        : @"(unknown)";
+}
+
+// Defined after the LYP section (needs the allowlists and states).
+static void StubLogExportNow(NSString *reason);
+static void StubLogScheduleExports(void);
+static void StubLogInstallShakeHandler(void);
 
 #pragma mark - INVocabulary stub
 
@@ -897,12 +1080,14 @@ static NSSet<NSString *> *LYPFlagKeys(void) {
 }
 
 static BOOL LYPReturnYES(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
+    StubLogRecordHit(@"Y", NSStringFromSelector(_cmd),
+                     StubLogClassNameForSelf(self), nil);
     return YES;
 }
 
 static BOOL LYPReturnNO(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
+    StubLogRecordHit(@"N", NSStringFromSelector(_cmd),
+                     StubLogClassNameForSelf(self), nil);
     return NO;
 }
 
@@ -928,8 +1113,12 @@ static void LYPloadSilentUnsendState(void) {
 }
 
 static BOOL LYPReturnSilentUnsend(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    return atomic_load(&gSilentUnsendEnabled) ? YES : NO;
+    BOOL result = atomic_load(&gSilentUnsendEnabled) ? YES : NO;
+    StubLogRecordHit(@"S", NSStringFromSelector(_cmd),
+                     StubLogClassNameForSelf(self),
+                     result ? @"returned YES" : @"returned NO "
+                     @"(kill switch)");
+    return result;
 }
 
 static BOOL LYPIsBoolGetter(Method m) {
@@ -954,8 +1143,10 @@ static BOOL LYPIsExcludedClassName(NSString *cn) {
     return NO;
 }
 
-static int LYPWrapGettersOnClass(Class cls, NSSet<NSString *> *yesSet,
-                                 NSSet<NSString *> *noSet, int *outNo) {
+static int LYPWrapGettersOnClass(Class cls, NSString *displayName,
+                                 NSSet<NSString *> *yesSet,
+                                 NSSet<NSString *> *noSet, int *outNo,
+                                 int *outSilent) {
     int hookedYes = 0;
     unsigned int mc = 0;
     Method *methods = class_copyMethodList(cls, &mc);
@@ -970,7 +1161,10 @@ static int LYPWrapGettersOnClass(Class cls, NSSet<NSString *> *yesSet,
                               : (IMP)(isYes ? LYPReturnYES : LYPReturnNO);
         if (method_getImplementation(methods[j]) == target) continue;
         method_setImplementation(methods[j], target);
-        if (isYes) hookedYes++; else (*outNo)++;
+        StubLogRecordHookedClass(sn, displayName);
+        if (isSilent) (*outSilent)++;
+        else if (isYes) hookedYes++;
+        else (*outNo)++;
     }
     if (methods != NULL) free(methods);
     return hookedYes;
@@ -986,22 +1180,36 @@ static void LYPInstallGetterHooks(void) {
     if (n <= 0) return;
     Class *classes = (Class *)malloc(sizeof(Class) * (unsigned)n);
     objc_getClassList(classes, n);
-    int hookedYes = 0, hookedNo = 0, skipped = 0;
+    int hookedYes = 0, hookedNo = 0, hookedSilent = 0, skipped = 0;
     for (int i = 0; i < n; i++) {
         NSString *cn = NSStringFromClass(classes[i]);
         if (LYPIsExcludedClassName(cn)) {
             skipped++;
             continue;
         }
-        hookedYes += LYPWrapGettersOnClass(classes[i], yesSet, noSet,
-                                           &hookedNo);
+        hookedYes += LYPWrapGettersOnClass(classes[i], cn, yesSet,
+                                           noSet, &hookedNo,
+                                           &hookedSilent);
         Class meta = object_getClass(classes[i]);
         if (meta != Nil) {
-            hookedYes += LYPWrapGettersOnClass(meta, yesSet, noSet,
-                                               &hookedNo);
+            hookedYes += LYPWrapGettersOnClass(
+                meta, [@"+" stringByAppendingString:cn], yesSet, noSet,
+                &hookedNo, &hookedSilent);
         }
     }
     free(classes);
+    atomic_fetch_add(&gLogGetterScanCount, 1);
+    atomic_fetch_add(&gLogHookedYesTotal, hookedYes);
+    atomic_fetch_add(&gLogHookedNoTotal, hookedNo);
+    atomic_fetch_add(&gLogHookedSilentTotal, hookedSilent);
+    atomic_store(&gLogExcludedClassCount, skipped);
+    StubLogEvent([NSString stringWithFormat:
+        @"getter scan #%d: newly hooked YES=%d NO=%d silent=%d "
+        @"(cumulative YES=%d NO=%d silent=%d, excluded classes=%d)",
+        atomic_load(&gLogGetterScanCount), hookedYes, hookedNo,
+        hookedSilent, atomic_load(&gLogHookedYesTotal),
+        atomic_load(&gLogHookedNoTotal),
+        atomic_load(&gLogHookedSilentTotal), skipped]);
     NSLog(@"[SiriVocabularyStub] LYP getter hooks: YES=%d NO=%d "
           @"(excluded classes=%d)", hookedYes, hookedNo, skipped);
 }
@@ -1015,10 +1223,14 @@ static BOOL StubBoolForKey(id self, SEL _cmd, NSString *key) {
     // Never consult NSUserDefaults here: cached atomic state, exact
     // allowlist, type check, re-entry guard. This is the recursion
     // lesson from the sibling tweak's crash loop.
+    if (!gInBoolForKeyHook) {
+        atomic_fetch_add(&gLogBoolForKeyTotal, 1);
+    }
     if (!gInBoolForKeyHook && atomic_load(&gLYPEnabled) &&
         [key isKindOfClass:[NSString class]] &&
         ![key hasPrefix:@"Stub"] &&
         [LYPFlagKeys() containsObject:key]) {
+        StubLogRecordHit(@"B", key, nil, @"returned YES");
         return YES;
     }
     if (gOrigBoolForKey != NULL) {
@@ -1081,10 +1293,17 @@ static NSInteger StubIntegerForKey(id self, SEL _cmd, NSString *key) {
         result = gOrigIntegerForKey(self, _cmd, key);
         gInIntegerForKeyHook = wasInHook;
     }
+    if (!gInIntegerForKeyHook) {
+        atomic_fetch_add(&gLogIntegerForKeyTotal, 1);
+    }
     if (!gInIntegerForKeyHook && atomic_load(&gLYPEnabled) &&
         [key isKindOfClass:[NSString class]] &&
-        [LYPTimeLimitKeys() containsObject:key] && result < 86400) {
-        return 86400;
+        [LYPTimeLimitKeys() containsObject:key]) {
+        NSInteger answer = result < 86400 ? 86400 : result;
+        StubLogRecordHit(@"I", key, nil,
+            [NSString stringWithFormat:@"original=%ld returned=%ld",
+                                       (long)result, (long)answer]);
+        return answer;
     }
     return result;
 }
@@ -1120,8 +1339,15 @@ static void LYPApplyFlagDefaults(void) {
 }
 
 static void LYPInstall(void) {
-    if (!LYPEnabled()) return;
+    if (!LYPEnabled()) {
+        StubLogEvent(@"LYP gates DISABLED (StubLYPDisabled)");
+        return;
+    }
     LYPloadSilentUnsendState();
+    StubLogEvent([NSString stringWithFormat:
+        @"LYP install (silent unsend %@)",
+        atomic_load(&gSilentUnsendEnabled) ? @"enabled"
+                                           : @"DISABLED"]);
     LYPInstallBoolForKeyHook();
     LYPInstallIntegerForKeyHook();
     LYPApplyFlagDefaults();
@@ -1138,6 +1364,612 @@ static void LYPInstall(void) {
             LYPInstallGetterHooks();
         });
     }
+}
+
+#pragma mark - Log export: writing the report (0.5.4.10)
+
+static NSString *StubLogDocumentsPath(void) {
+    NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES);
+    return paths.firstObject;
+}
+
+static NSString *StubLogExportFilePath(void) {
+    NSString *documents = StubLogDocumentsPath();
+    return documents != nil
+        ? [documents stringByAppendingPathComponent:kStubLogFileName]
+        : nil;
+}
+
+static BOOL StubLogKeyLooksSecret(NSString *key) {
+    NSString *lower = key.lowercaseString;
+    for (NSString *needle in @[@"token", @"password", @"passwd",
+                               @"secret", @"auth", @"credential",
+                               @"keychain", @"session", @"cookie",
+                               @"privatekey", @"private_key"]) {
+        if ([lower containsString:needle]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSString *StubLogDescribeValue(id value) {
+    if (value == nil) {
+        return @"(nil)";
+    }
+    if ([value isKindOfClass:[NSData class]]) {
+        return [NSString stringWithFormat:@"<data %lu bytes>",
+                                          (unsigned long)
+                                              [(NSData *)value length]];
+    }
+    NSString *text = [NSString stringWithFormat:@"%@ (%@)", value,
+                                                NSStringFromClass(
+                                                    [value class])];
+    if (text.length > 300) {
+        text = [[text substringToIndex:300]
+            stringByAppendingString:@"...<truncated>"];
+    }
+    return text;
+}
+
+// Mask the value part of lines that mention secrets, in attached
+// text files. Line-based and conservative: the key name stays so
+// the shape of the log is still visible.
+static NSString *StubLogMaskSecretLines(NSString *content) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSString *line in
+         [content componentsSeparatedByString:@"\n"]) {
+        NSString *lower = line.lowercaseString;
+        BOOL secret = NO;
+        for (NSString *needle in @[@"token", @"password", @"secret",
+                                   @"authorization", @"cookie"]) {
+            if ([lower containsString:needle]) {
+                secret = YES;
+                break;
+            }
+        }
+        if (secret) {
+            NSRange eq = [line rangeOfString:@"="];
+            NSRange colon = [line rangeOfString:@":"];
+            NSUInteger cut = NSNotFound;
+            if (eq.location != NSNotFound) {
+                cut = eq.location;
+            } else if (colon.location != NSNotFound) {
+                cut = colon.location;
+            }
+            if (cut != NSNotFound) {
+                [lines addObject:[[line substringToIndex:cut + 1]
+                    stringByAppendingString:@" <masked>"]];
+                continue;
+            }
+            [lines addObject:@"<masked line>"];
+            continue;
+        }
+        [lines addObject:line];
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+static void StubLogAppendSelectorSection(
+    NSMutableString *out, NSString *title, NSString *category,
+    NSArray<NSString *> *selectorNames,
+    NSDictionary<NSString *, NSNumber *> *counters,
+    NSDictionary<NSString *, NSString *> *lastValues,
+    NSDictionary<NSString *, NSSet<NSString *> *> *hookedClasses) {
+    [out appendFormat:@"\n-- %@ --\n", title];
+    for (NSString *name in selectorNames) {
+        NSString *prefix =
+            [NSString stringWithFormat:@"%@|%@|", category, name];
+        long total = 0;
+        NSMutableArray<NSString *> *perClass = [NSMutableArray array];
+        for (NSString *key in counters) {
+            if ([key hasPrefix:prefix]) {
+                long count = counters[key].longValue;
+                total += count;
+                NSString *cls =
+                    [key substringFromIndex:prefix.length];
+                NSString *last = lastValues[key];
+                [perClass addObject:last != nil
+                    ? [NSString stringWithFormat:@"%@ x%ld (%@)",
+                                                 cls, count, last]
+                    : [NSString stringWithFormat:@"%@ x%ld",
+                                                 cls, count]];
+            }
+        }
+        [perClass sortUsingSelector:@selector(compare:)];
+        NSSet<NSString *> *hooked = hookedClasses[name];
+        NSString *hookedText = hooked.count > 0
+            ? [[hooked.allObjects
+                  sortedArrayUsingSelector:@selector(compare:)]
+                  componentsJoinedByString:@", "]
+            : @"(none - no class had this BOOL getter)";
+        [out appendFormat:@"%@: hits=%ld hookedOn=[%@]%@\n", name,
+                          total, hookedText,
+                          perClass.count > 0
+                              ? [NSString stringWithFormat:
+                                    @" calledOn=[%@]",
+                                    [perClass componentsJoinedByString:
+                                                  @", "]]
+                              : @""];
+    }
+}
+
+static NSString *StubLogBuildReport(NSString *reason) {
+    // Snapshot the recording state, then build outside the mutex.
+    pthread_mutex_lock(&gLogMutex);
+    NSDictionary *counters = [gLogCounters copy] ?: @{};
+    NSDictionary *lastValues = [gLogLastValues copy] ?: @{};
+    NSMutableDictionary *hookedCopy = [NSMutableDictionary dictionary];
+    for (NSString *key in gLogHookedClasses) {
+        hookedCopy[key] = [gLogHookedClasses[key] copy];
+    }
+    NSArray<NSString *> *events = [gLogEvents copy] ?: @[];
+    pthread_mutex_unlock(&gLogMutex);
+
+    NSMutableString *out = [NSMutableString string];
+    [out appendString:@"LINE log export (RUIN + SiriVocabularyStub)\n"];
+    [out appendFormat:@"exported: %@\n",
+                      StubLogTimestamp([NSDate date])];
+    [out appendFormat:@"reason: %@\n", reason ?: @"(none)"];
+    [out appendFormat:@"stub version: %@\n", kStubVersion];
+    if (gStubLaunchDate != nil) {
+        [out appendFormat:@"stub loaded: %@ (%.0f s ago)\n",
+                          StubLogTimestamp(gStubLaunchDate),
+                          -[gStubLaunchDate timeIntervalSinceNow]];
+    }
+    // On-disk plist read directly from the file, bypassing the
+    // in-process version answer, so this proves which build is
+    // actually installed.
+    NSString *bundlePath = [NSBundle mainBundle].bundlePath;
+    NSDictionary *diskPlist = nil;
+    if (bundlePath != nil) {
+        diskPlist = [NSDictionary dictionaryWithContentsOfFile:
+            [bundlePath stringByAppendingPathComponent:@"Info.plist"]];
+    }
+    [out appendFormat:@"bundle path: %@\n", bundlePath ?: @"(nil)"];
+    [out appendFormat:@"on-disk CFBundleIdentifier: %@\n",
+                      diskPlist[@"CFBundleIdentifier"] ?: @"(unknown)"];
+    [out appendFormat:@"on-disk CFBundleShortVersionString: %@\n",
+                      diskPlist[@"CFBundleShortVersionString"]
+                          ?: @"(unknown)"];
+    [out appendFormat:@"on-disk CFBundleVersion: %@\n",
+                      diskPlist[@"CFBundleVersion"] ?: @"(unknown)"];
+    [out appendFormat:@"reported to LINE/servers: %@ (%@)\n",
+                      kRealShortVersion, kRealBundleVersion];
+    UIDevice *device = [UIDevice currentDevice];
+    [out appendFormat:@"device: %@ / %@ %@ / idiom=%ld\n",
+                      device.model, device.systemName,
+                      device.systemVersion,
+                      (long)device.userInterfaceIdiom];
+    [out appendFormat:@"process: %@ pid=%d\n",
+                      [NSProcessInfo processInfo].processName,
+                      [NSProcessInfo processInfo].processIdentifier];
+    [out appendString:@"note: NSLog output is NOT captured; this "
+                      @"file contains stub gate recording, defaults, "
+                      @"and Documents contents only.\n"];
+
+    [out appendString:@"\n== stub state ==\n"];
+    [out appendFormat:@"log export: %@ (kill switch "
+                      @"StubLogExportDisabled)\n",
+                      StubLogEnabled() ? @"enabled" : @"DISABLED"];
+    [out appendFormat:@"LYP gates: %@ (kill switch "
+                      @"StubLYPDisabled)\n",
+                      atomic_load(&gLYPEnabled) ? @"enabled"
+                                                : @"DISABLED"];
+    [out appendFormat:@"silent unsend: %@ (kill switch "
+                      @"StubSilentUnsendDisabled)\n",
+                      atomic_load(&gSilentUnsendEnabled)
+                          ? @"enabled" : @"DISABLED"];
+    [out appendFormat:@"boolForKey: hook installed: %@ "
+                      @"(total calls seen: %ld)\n",
+                      atomic_load(&gBoolForKeyHookInstalled)
+                          ? @"yes" : @"no",
+                      atomic_load(&gLogBoolForKeyTotal)];
+    [out appendFormat:@"integerForKey: hook installed: %@ "
+                      @"(total calls seen: %ld)\n",
+                      atomic_load(&gIntegerForKeyHookInstalled)
+                          ? @"yes" : @"no",
+                      atomic_load(&gLogIntegerForKeyTotal)];
+    [out appendFormat:@"getter scans: %d, cumulative hooked "
+                      @"YES=%d NO=%d isSilentUnsend=%d, excluded "
+                      @"classes in last scan=%d\n",
+                      atomic_load(&gLogGetterScanCount),
+                      atomic_load(&gLogHookedYesTotal),
+                      atomic_load(&gLogHookedNoTotal),
+                      atomic_load(&gLogHookedSilentTotal),
+                      atomic_load(&gLogExcludedClassCount)];
+
+    [out appendString:@"\n== gate hits (0 = never called; that is "
+                      @"diagnostic information) ==\n"];
+    StubLogAppendSelectorSection(out, @"YES getters", @"Y",
+                                 LYPYesSelectors(), counters,
+                                 lastValues, hookedCopy);
+    StubLogAppendSelectorSection(out, @"NO getters", @"N",
+                                 LYPNoSelectors(), counters,
+                                 lastValues, hookedCopy);
+    StubLogAppendSelectorSection(out, @"silent unsend", @"S",
+                                 @[@"isSilentUnsend"], counters,
+                                 lastValues, hookedCopy);
+
+    [out appendString:@"\n-- boolForKey: allowlist keys "
+                      @"(answered YES) --\n"];
+    NSArray<NSString *> *flagKeys =
+        [LYPFlagKeys().allObjects
+            sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *key in flagKeys) {
+        NSString *counterKey =
+            [NSString stringWithFormat:@"B|%@", key];
+        [out appendFormat:@"%@: hits=%ld\n", key,
+                          counters[counterKey].longValue];
+    }
+    [out appendString:@"\n-- integerForKey: time-limit keys "
+                      @"(answered max(original, 86400)) --\n"];
+    NSArray<NSString *> *timeKeys =
+        [LYPTimeLimitKeys().allObjects
+            sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *key in timeKeys) {
+        NSString *counterKey =
+            [NSString stringWithFormat:@"I|%@", key];
+        NSString *last = lastValues[counterKey];
+        [out appendFormat:@"%@: hits=%ld%@\n", key,
+                          counters[counterKey].longValue,
+                          last != nil
+                              ? [NSString stringWithFormat:
+                                    @" last: %@", last]
+                              : @""];
+    }
+
+    [out appendString:@"\n== recent stub events (first hits, "
+                      @"installs, exports) ==\n"];
+    if (events.count == 0) {
+        [out appendString:@"(none)\n"];
+    } else {
+        for (NSString *event in events) {
+            [out appendFormat:@"%@\n", event];
+        }
+    }
+
+    [out appendString:@"\n== NSUserDefaults RUIN* / Stub* "
+                      @"(secret-looking values masked) ==\n"];
+    NSDictionary *defaults =
+        [[NSUserDefaults standardUserDefaults]
+            dictionaryRepresentation];
+    NSMutableArray<NSString *> *defaultKeys = [NSMutableArray array];
+    for (NSString *key in defaults) {
+        if ([key hasPrefix:@"RUIN"] || [key hasPrefix:@"Stub"]) {
+            [defaultKeys addObject:key];
+        }
+    }
+    [defaultKeys sortUsingSelector:@selector(compare:)];
+    if (defaultKeys.count == 0) {
+        [out appendString:@"(none)\n"];
+    }
+    for (NSString *key in defaultKeys) {
+        if (StubLogKeyLooksSecret(key)) {
+            [out appendFormat:@"%@ = <masked>\n", key];
+        } else {
+            [out appendFormat:@"%@ = %@\n", key,
+                              StubLogDescribeValue(defaults[key])];
+        }
+    }
+
+    NSString *documents = StubLogDocumentsPath();
+    [out appendFormat:@"\n== Documents listing (%@) ==\n",
+                      documents ?: @"(nil)"];
+    NSMutableArray<NSString *> *relativePaths =
+        [NSMutableArray array];
+    if (documents != nil) {
+        NSDirectoryEnumerator *enumerator =
+            [[NSFileManager defaultManager]
+                enumeratorAtPath:documents];
+        NSString *relative = nil;
+        while ((relative = [enumerator nextObject]) != nil) {
+            [relativePaths addObject:relative];
+            if (relativePaths.count >= 5000) {
+                break;
+            }
+        }
+    }
+    [relativePaths sortUsingSelector:@selector(compare:)];
+    const NSUInteger kListingCap = 2000;
+    NSUInteger listed = 0;
+    NSMutableArray<NSString *> *attachCandidates =
+        [NSMutableArray array];
+    for (NSString *relative in relativePaths) {
+        NSString *full =
+            [documents stringByAppendingPathComponent:relative];
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:full error:nil];
+        BOOL isDirectory =
+            [attrs[NSFileType] isEqualToString:NSFileTypeDirectory];
+        if (listed < kListingCap) {
+            NSDate *modified = attrs[NSFileModificationDate];
+            [out appendFormat:@"%@%@ %llu bytes%@\n", relative,
+                              isDirectory ? @"/" : @"",
+                              [attrs[NSFileSize] unsignedLongLongValue],
+                              modified != nil
+                                  ? [NSString stringWithFormat:
+                                        @" modified %@",
+                                        StubLogTimestamp(modified)]
+                                  : @""];
+            listed++;
+        }
+        if (!isDirectory &&
+            ![relative.lastPathComponent
+                isEqualToString:kStubLogFileName]) {
+            NSString *ext = relative.pathExtension.lowercaseString;
+            if ([@[@"txt", @"log", @"json", @"md", @"csv"]
+                    containsObject:ext]) {
+                [attachCandidates addObject:relative];
+            }
+        }
+    }
+    if (relativePaths.count > listed) {
+        [out appendFormat:@"... listing truncated: %lu of %lu "
+                          @"entries shown\n",
+                          (unsigned long)listed,
+                          (unsigned long)relativePaths.count];
+    }
+    if (relativePaths.count == 0) {
+        [out appendString:@"(empty)\n"];
+    }
+
+    [out appendString:@"\n== attached small text/log files from "
+                      @"Documents (secret lines masked) ==\n"];
+    const unsigned long long kAttachFileCap = 64 * 1024;
+    const unsigned long long kAttachTotalCap = 512 * 1024;
+    unsigned long long attachedTotal = 0;
+    NSUInteger attachedCount = 0;
+    for (NSString *relative in attachCandidates) {
+        NSString *full =
+            [documents stringByAppendingPathComponent:relative];
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:full error:nil];
+        unsigned long long size =
+            [attrs[NSFileSize] unsignedLongLongValue];
+        if (size > kAttachFileCap) {
+            [out appendFormat:@"\n--- %@ (%llu bytes, skipped: "
+                              @"over %llu byte per-file cap) ---\n",
+                              relative, size, kAttachFileCap];
+            continue;
+        }
+        if (attachedTotal + size > kAttachTotalCap) {
+            [out appendFormat:@"\n--- %@ (%llu bytes, skipped: "
+                              @"total attach cap reached) ---\n",
+                              relative, size];
+            continue;
+        }
+        NSData *data = [NSData dataWithContentsOfFile:full];
+        if (data == nil) {
+            continue;
+        }
+        NSString *content = [[NSString alloc]
+            initWithData:data encoding:NSUTF8StringEncoding];
+        if (content == nil) {
+            content = [[NSString alloc]
+                initWithData:data
+                    encoding:NSISOLatin1StringEncoding];
+        }
+        if (content == nil) {
+            [out appendFormat:@"\n--- %@ (%llu bytes, skipped: "
+                              @"not decodable as text) ---\n",
+                              relative, size];
+            continue;
+        }
+        attachedTotal += size;
+        attachedCount++;
+        [out appendFormat:@"\n--- %@ (%llu bytes) ---\n%@\n",
+                          relative, size,
+                          StubLogMaskSecretLines(content)];
+    }
+    if (attachedCount == 0) {
+        [out appendString:@"(no small text/log files attached)\n"];
+    }
+    [out appendString:@"\n== end of LINE log export ==\n"];
+    return out;
+}
+
+static atomic_bool gLogExportInFlight = false;
+
+static void StubLogExportNow(NSString *reason) {
+    if (!StubLogEnabled()) {
+        return;
+    }
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&gLogExportInFlight,
+                                        &expected, true)) {
+        return;
+    }
+    @try {
+        NSString *path = StubLogExportFilePath();
+        if (path != nil) {
+            NSString *report = StubLogBuildReport(reason);
+            NSError *error = nil;
+            BOOL ok = [report writeToFile:path
+                               atomically:YES
+                                 encoding:NSUTF8StringEncoding
+                                    error:&error];
+            StubLogEvent([NSString stringWithFormat:
+                @"log export (%@) %@%@",
+                reason ?: @"?", ok ? @"written" : @"FAILED",
+                ok ? @"" : [NSString stringWithFormat:
+                               @": %@", error.localizedDescription
+                                           ?: @"unknown error"]]);
+        }
+    } @catch (__unused NSException *exception) {
+        // Logging must never take the app down with it.
+    }
+    atomic_store(&gLogExportInFlight, false);
+}
+
+static void StubLogExportAsync(NSString *reason) {
+    if (!StubLogEnabled()) {
+        return;
+    }
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            StubLogExportNow(reason);
+        });
+}
+
+static void StubLogScheduleExports(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        if (!StubLogEnabled()) {
+            return;
+        }
+        StubLogEvent(@"log export scheduled (launch +2s/+10s, "
+                     @"then every 30s, on resign-active, shake "
+                     @"to share)");
+        for (NSNumber *delay in @[@2.0, @10.0]) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW,
+                              (int64_t)(delay.doubleValue *
+                                        NSEC_PER_SEC)),
+                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    StubLogExportNow([NSString stringWithFormat:
+                        @"launch +%@s", delay]);
+                });
+        }
+        // Periodic refresh so the file is current whenever it is
+        // pulled out through file sharing.
+        __block void (^tick)(void) = nil;
+        void (^tickImpl)(void) = ^{
+            StubLogExportNow(@"periodic 30s");
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW,
+                              (int64_t)(30.0 * NSEC_PER_SEC)),
+                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                tick);
+        };
+        tick = tickImpl;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(30.0 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY,
+                                                 0),
+                       tick);
+        NSNotificationCenter *center =
+            [NSNotificationCenter defaultCenter];
+        [center addObserverForName:
+                    UIApplicationWillResignActiveNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+                            StubLogExportAsync(@"resign active");
+                        }];
+        [center addObserverForName:
+                    UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+                            StubLogExportAsync(@"became active");
+                        }];
+    });
+}
+
+#pragma mark - Log export: shake to share
+
+typedef void (*MotionEndedIMP)(id, SEL, UIEventSubtype, UIEvent *);
+static MotionEndedIMP gOrigMotionEnded = NULL;
+static atomic_bool gLogSharePresenting = false;
+
+static UIViewController *StubLogTopViewController(void) {
+    UIWindow *keyWindow = nil;
+    for (UIWindow *window in
+         UIApplication.sharedApplication.windows) {
+        if (window.isKeyWindow) {
+            keyWindow = window;
+            break;
+        }
+    }
+    if (keyWindow == nil) {
+        keyWindow =
+            UIApplication.sharedApplication.windows.firstObject;
+    }
+    UIViewController *vc = keyWindow.rootViewController;
+    while (vc.presentedViewController != nil) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+static void StubLogShareExport(void) {
+    if (!StubLogEnabled()) {
+        return;
+    }
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&gLogSharePresenting,
+                                        &expected, true)) {
+        return;
+    }
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            StubLogExportNow(@"shake");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSString *path = StubLogExportFilePath();
+                UIViewController *top = StubLogTopViewController();
+                if (path == nil || top == nil ||
+                    top.view.window == nil ||
+                    ![[NSFileManager defaultManager]
+                        fileExistsAtPath:path]) {
+                    atomic_store(&gLogSharePresenting, false);
+                    return;
+                }
+                NSURL *url = [NSURL fileURLWithPath:path];
+                UIActivityViewController *share =
+                    [[UIActivityViewController alloc]
+                        initWithActivityItems:@[url]
+                        applicationActivities:nil];
+                share.completionWithItemsHandler =
+                    ^(__unused UIActivityType activityType,
+                      __unused BOOL completed,
+                      __unused NSArray *returnedItems,
+                      __unused NSError *activityError) {
+                        atomic_store(&gLogSharePresenting, false);
+                    };
+                // iPad popover anchor; without it presentation
+                // throws on iPad.
+                share.popoverPresentationController.sourceView =
+                    top.view;
+                share.popoverPresentationController.sourceRect =
+                    CGRectMake(top.view.bounds.size.width / 2.0,
+                               top.view.bounds.size.height / 2.0,
+                               1.0, 1.0);
+                [top presentViewController:share
+                                  animated:YES
+                                completion:nil];
+                StubLogEvent(@"shake: share sheet presented");
+            });
+        });
+}
+
+static void StubMotionEnded(id self, SEL _cmd, UIEventSubtype motion,
+                            UIEvent *event) {
+    if (gOrigMotionEnded != NULL) {
+        gOrigMotionEnded(self, _cmd, motion, event);
+    }
+    if (motion == UIEventSubtypeMotionShake) {
+        StubLogShareExport();
+    }
+}
+
+static void StubLogInstallShakeHandler(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        if (!StubLogEnabled()) {
+            return;
+        }
+        Method m = class_getInstanceMethod(
+            [UIWindow class], @selector(motionEnded:withEvent:));
+        if (m != NULL &&
+            method_getImplementation(m) != (IMP)StubMotionEnded) {
+            gOrigMotionEnded =
+                (MotionEndedIMP)method_getImplementation(m);
+            method_setImplementation(m, (IMP)StubMotionEnded);
+            StubLogEvent(@"shake handler installed on UIWindow");
+        }
+    });
 }
 
 #pragma mark - Call permission priming
@@ -1311,10 +2143,15 @@ static void SiriVocabularyStubImageAdded(const struct mach_header *header, intpt
 
 __attribute__((constructor))
 static void SiriVocabularyStubInit(void) {
+    StubLogLoadState();
+    StubLogEvent([NSString stringWithFormat:
+        @"stub %@ constructor (log export %@)", kStubVersion,
+        StubLogEnabled() ? @"enabled" : @"DISABLED"]);
     InstallVersionHooks();
     SiriVocabularyStubInstall();
     InstallPrimaryLoginPinning();
     LYPInstall();
+    StubLogScheduleExports();
     _dyld_register_func_for_add_image(SiriVocabularyStubImageAdded);
     dispatch_async(dispatch_get_main_queue(), ^{
         InstallVersionHooks();
@@ -1322,6 +2159,7 @@ static void SiriVocabularyStubInit(void) {
         EnableThemeBackgroundOnce();
         StartSendButtonGuardian();
         PrimeCallPermissions();
+        StubLogInstallShakeHandler();
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
