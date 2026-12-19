@@ -1,5 +1,51 @@
 # 変更履歴
 
+## RUIN 0.5.4.9 (2026-12-19) — 絵文字／編集／サブプロフィール／痕跡なし取消のゲート追加
+
+RUIN入りLINE（公式RUIN-0.5.4 dylib無改変＋SiriVocabularyStub）の
+0.5.4.8→0.5.4.9。スタブのLYPゲート解放を拡張。追加したセレクタ／
+キーは全てLINE 26.19.0バイナリのstringsで実在を裏取りした exact
+allowlist のみ（substringマッチなし、boolForKey:/integerForKey:
+ラッパーは自前状態をNSUserDefaultsで読まない）。
+
+- **絵文字プレミアム**: 独立した isEmojiPremium 系ゲートは存在せず、
+  絵文字はスタンププレミアムの一部（category.premiumsticker.
+  emojicount 等）。hasActiveStickerPremiumSubscription /
+  isStickersPremiumEnabled / hasValidPremiumSubscription /
+  isUserProfilePremiumBenefitEnabled を追加。ダウンロード所有判定
+  （MyPremiumStickers）はサーバー側で止まる可能性あり。
+- **メッセージ編集**: isLabsMessageEditEnabled(+Settings)、
+  RawPremiumMessageEditEnabledKey(+MarkEntry)、
+  IsLabsMessageEditEnabledKey、PremiumFeatureEnabledKey を追加。
+  時間制限キー MessageEditTimeLimitChatKey /
+  MessageEditTimeLimitKeepMemoKey（＋MessageUnsendPremiumTimeLimitKey）
+  は integerForKey: で max(元の値, 86400) を返す（単位が秒なら24h、
+  ms等でも元の値を縮めない）。
+- **サブプロフィール**: canUseSubProfile /
+  isAllowedToManageSubProfiles / isSubProfileEnabled /
+  isSubProfileEntryPointEnabled / isSubProfileGroupChatCreateEnabled /
+  isSubProfileMenuVisible / isShowCreateSubProfileButton を追加。
+  IsLYPSubProfileEnabledKey というフラグキーはバイナリに存在しない
+  ため入れていない。作成自体はサーバー依存の可能性あり。
+- **痕跡なし送信取消**: LineSilentlyUnsendMessageRequest と ObjC
+  プロパティ isSilentUnsend（TB,N,GisSilentUnsend）、
+  silentlyUnsendable、RawPremiumUnsendEnabledKey を確認。
+  isSilentUnsend は専用IMPでYESを返し全ての送信取消で silent 経路を
+  試みる（silentUnsendFellBackToNormalUnsend があり、サーバー拒否時は
+  通常取消へフォールバックする想定）。相手側に痕跡が残らないかは
+  サーバー挙動次第で未確認。専用キルスイッチ
+  StubSilentUnsendDisabled=YES でこの機能だけ無効化できる。
+- サブ端末モード無効化（iPadメインログイン保護）は維持。
+- IPA: LINE-RUIN-0.5.4.9-unsigned.ipa（184,829,538バイト、
+  https://d.kuku.lu/yewyyt7tm）。Bundle ID純正 jp.naver.line、
+  拡張8個も純正ID、内部バージョン0.5.4.9（プロセス内申告は
+  26.19.0）、RUIN dylib無改変（sha256一致）、注入はRUIN＋スタブの
+  2件。検証は tools/verify_ruin_ipa.py で全項目OK。
+- 洋平のアプリソース（appnext-mods-source）も0.5.4.9に差し替え、
+  apps.json実取得で確認済み。
+- 実機未確認（絵文字DL、編集、サブプロフィール作成、取消時の
+  相手側表示）。
+
 ## v1.4.0 (2026-12-12) — LYP設定クラッシュループ修正 + 設定入口変更
 
 実機報告「LYP系の設定を触ると次からクラッシュ」の修正。
