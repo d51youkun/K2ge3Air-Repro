@@ -46,15 +46,17 @@
 //   shows in chats; the user can turn it back off afterwards.
 //
 // LYP premium client-side gates are also opened here (24-hour unsend,
-// scroll preview, sticker premium download entry): exact-allowlist
-// BOOL getters are answered YES, and exact known feature-flag keys
-// read YES through boolForKey:. This only opens the client side;
-// server-side membership/ownership checks may still refuse the
-// actual unsend/download. The boolForKey: wrapper never consults
+// scroll preview, sticker/emoji premium download entry, message edit,
+// sub-profile, silent unsend): exact-allowlist BOOL getters are
+// answered YES, and exact known feature-flag keys read YES through
+// boolForKey:. This only opens the client side; server-side
+// membership/ownership checks may still refuse the actual
+// unsend/edit/download. The boolForKey: wrapper never consults
 // NSUserDefaults for its own state (cached plain BOOL + re-entry
 // guard + exact allowlist), which is the lesson from an earlier
-// infinite-recursion crash loop in a sibling tweak. Kill switch:
-// set StubLYPDisabled=YES in defaults and relaunch.
+// infinite-recursion crash loop in a sibling tweak. Kill switches:
+// set StubLYPDisabled=YES in defaults and relaunch (all gates), or
+// StubSilentUnsendDisabled=YES (silent unsend only).
 //
 // Voice/video calls can fail immediately with a microphone/speaker
 // error (N1) inside a LiveContainer-style host: TCC grants belong to
@@ -773,6 +775,35 @@ static void StartSendButtonGuardian(void) {
 //   isStickerPremiumBasicEligible, IsStickerPremiumEnabledKey,
 //   PremiumStickerPackageAvailabilityManager. Download ownership
 //   (MyPremiumStickers) is server-side and may still refuse.
+// - 0.5.4.9 additions, all exact strings verified in the LINE
+//   26.19.0 binary (2026-12-19):
+//   * Emoji premium is part of sticker premium (no separate
+//     isEmojiPremium gate exists; strings show
+//     category.premiumsticker.emojicount, settings.stickers.
+//     premium.tab.emoji, OwnedSubscribedSticker/Sticon). Added
+//     hasActiveStickerPremiumSubscription / isStickersPremiumEnabled
+//     / hasValidPremiumSubscription /
+//     isUserProfilePremiumBenefitEnabled.
+//   * Message edit: isLabsMessageEditEnabled(+Settings),
+//     RawPremiumMessageEditEnabledKey(+MarkEntry),
+//     IsLabsMessageEditEnabledKey, and the time-limit keys
+//     MessageEditTimeLimitChatKey / MessageEditTimeLimitKeepMemoKey
+//     (plus MessageUnsendPremiumTimeLimitKey) via integerForKey:.
+//   * Sub-profile: canUseSubProfile, isAllowedToManageSubProfiles,
+//     isSubProfileEnabled / EntryPointEnabled /
+//     GroupChatCreateEnabled / MenuVisible,
+//     isShowCreateSubProfileButton. No IsLYPSubProfileEnabledKey
+//     flag key exists in the binary, so none is added. Creation
+//     itself is server-side and may still refuse.
+//   * Silent (trace-less) unsend: LineSilentlyUnsendMessageRequest
+//     and the ObjC property isSilentUnsend (TB,N,GisSilentUnsend)
+//     plus silentlyUnsendable and RawPremiumUnsendEnabledKey exist.
+//     isSilentUnsend is answered YES by a dedicated IMP so every
+//     unsend attempts the silent route; the binary also contains
+//     silentUnsendFellBackToNormalUnsend, i.e. the client can fall
+//     back to a normal unsend if the server refuses. Whether the
+//     other side sees no trace is ultimately server behaviour and
+//     is NOT verified here. Kill switch: StubSilentUnsendDisabled.
 static atomic_bool gLYPEnabled = true;
 static atomic_bool gLYPStateLoaded = false;
 
@@ -813,6 +844,18 @@ static NSArray<NSString *> *LYPYesSelectors(void) {
         @"isPremiumLiteEntryEnjoyEnabled", @"isValidPremiumUser",
         @"isStickerPremiumEnabled", @"isStickerPremiumBasicEligible",
         @"scrollPreviewEnabled",
+        // 0.5.4.9: sticker/emoji premium, sub-profile, message edit,
+        // silent unsend availability (exact strings, see above).
+        @"hasActiveStickerPremiumSubscription",
+        @"isStickersPremiumEnabled", @"hasValidPremiumSubscription",
+        @"isUserProfilePremiumBenefitEnabled",
+        @"canUseSubProfile", @"isAllowedToManageSubProfiles",
+        @"isSubProfileEnabled", @"isSubProfileEntryPointEnabled",
+        @"isSubProfileGroupChatCreateEnabled",
+        @"isSubProfileMenuVisible", @"isShowCreateSubProfileButton",
+        @"isLabsMessageEditEnabled",
+        @"isLabsMessageEditSettingsEnabled",
+        @"silentlyUnsendable",
     ];
 }
 
@@ -842,6 +885,12 @@ static NSSet<NSString *> *LYPFlagKeys(void) {
             @"RawPremiumMuteMessageEnabledKey",
             @"IsStickerPremiumEnabledKey",
             @"ScrollPreviewSettingsKey",
+            // 0.5.4.9 additions (exact strings, see above).
+            @"RawPremiumUnsendEnabledKey",
+            @"RawPremiumMessageEditEnabledKey",
+            @"RawPremiumMessageEditMarkEntryEnabledKey",
+            @"IsLabsMessageEditEnabledKey",
+            @"PremiumFeatureEnabledKey",
         ]];
     });
     return keys;
@@ -855,6 +904,32 @@ static BOOL LYPReturnYES(id self, SEL _cmd) {
 static BOOL LYPReturnNO(id self, SEL _cmd) {
     (void)self; (void)_cmd;
     return NO;
+}
+
+// Silent unsend has its own kill switch so it can be turned off
+// without disabling every LYP gate. State is cached in an atomic at
+// install time; the IMP itself never touches NSUserDefaults.
+static atomic_bool gSilentUnsendEnabled = true;
+static atomic_bool gSilentUnsendStateLoaded = false;
+
+static void LYPloadSilentUnsendState(void) {
+    bool expected = false;
+    if (atomic_compare_exchange_strong(&gSilentUnsendStateLoaded,
+                                       &expected, true)) {
+        id v = [[NSUserDefaults standardUserDefaults]
+            objectForKey:@"StubSilentUnsendDisabled"];
+        if ([v isKindOfClass:[NSNumber class]] && [v boolValue]) {
+            atomic_store(&gSilentUnsendEnabled, false);
+        }
+        NSLog(@"[SiriVocabularyStub] silent unsend %@",
+              atomic_load(&gSilentUnsendEnabled) ? @"enabled"
+                                                 : @"disabled");
+    }
+}
+
+static BOOL LYPReturnSilentUnsend(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return atomic_load(&gSilentUnsendEnabled) ? YES : NO;
 }
 
 static BOOL LYPIsBoolGetter(Method m) {
@@ -886,11 +961,13 @@ static int LYPWrapGettersOnClass(Class cls, NSSet<NSString *> *yesSet,
     Method *methods = class_copyMethodList(cls, &mc);
     for (unsigned int j = 0; j < mc; j++) {
         NSString *sn = NSStringFromSelector(method_getName(methods[j]));
-        BOOL isYes = [yesSet containsObject:sn];
+        BOOL isSilent = [sn isEqualToString:@"isSilentUnsend"];
+        BOOL isYes = isSilent || [yesSet containsObject:sn];
         BOOL isNo = !isYes && [noSet containsObject:sn];
         if (!isYes && !isNo) continue;
         if (!LYPIsBoolGetter(methods[j])) continue;
-        IMP target = (IMP)(isYes ? LYPReturnYES : LYPReturnNO);
+        IMP target = isSilent ? (IMP)LYPReturnSilentUnsend
+                              : (IMP)(isYes ? LYPReturnYES : LYPReturnNO);
         if (method_getImplementation(methods[j]) == target) continue;
         method_setImplementation(methods[j], target);
         if (isYes) hookedYes++; else (*outNo)++;
@@ -971,6 +1048,66 @@ static void LYPInstallBoolForKeyHook(void) {
     }
 }
 
+// Time-limit keys (message edit / premium unsend) are integers, not
+// bools, so they get their own exact-allowlist integerForKey: hook.
+// The answer is max(original, 86400): if the stored unit is seconds
+// this opens a 24h window; if it is a larger unit (e.g. ms) the
+// original value is never shrunk. Same rules as boolForKey: cached
+// atomic state, exact allowlist, re-entry guard, and the wrapper
+// never consults NSUserDefaults for its own state.
+static NSSet<NSString *> *LYPTimeLimitKeys(void) {
+    static NSSet<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = [NSSet setWithArray:@[
+            @"MessageEditTimeLimitChatKey",
+            @"MessageEditTimeLimitKeepMemoKey",
+            @"MessageUnsendPremiumTimeLimitKey",
+        ]];
+    });
+    return keys;
+}
+
+typedef NSInteger (*IntegerForKeyIMP)(id, SEL, NSString *);
+static IntegerForKeyIMP gOrigIntegerForKey = NULL;
+static atomic_bool gIntegerForKeyHookInstalled = false;
+static __thread BOOL gInIntegerForKeyHook = NO;
+
+static NSInteger StubIntegerForKey(id self, SEL _cmd, NSString *key) {
+    NSInteger result = 0;
+    if (gOrigIntegerForKey != NULL) {
+        BOOL wasInHook = gInIntegerForKeyHook;
+        gInIntegerForKeyHook = YES;
+        result = gOrigIntegerForKey(self, _cmd, key);
+        gInIntegerForKeyHook = wasInHook;
+    }
+    if (!gInIntegerForKeyHook && atomic_load(&gLYPEnabled) &&
+        [key isKindOfClass:[NSString class]] &&
+        [LYPTimeLimitKeys() containsObject:key] && result < 86400) {
+        return 86400;
+    }
+    return result;
+}
+
+static void LYPInstallIntegerForKeyHook(void) {
+    if (!LYPEnabled()) return;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&gIntegerForKeyHookInstalled,
+                                        &expected, true)) {
+        return;
+    }
+    Class cls = [NSUserDefaults class];
+    Method m = class_getInstanceMethod(cls, @selector(integerForKey:));
+    if (m != NULL &&
+        method_getImplementation(m) != (IMP)StubIntegerForKey) {
+        gOrigIntegerForKey =
+            (IntegerForKeyIMP)method_getImplementation(m);
+        method_setImplementation(m, (IMP)StubIntegerForKey);
+        NSLog(@"[SiriVocabularyStub] LYP integerForKey time-limit "
+              @"allowlist hook installed");
+    }
+}
+
 static void LYPApplyFlagDefaults(void) {
     if (!LYPEnabled()) return;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -984,7 +1121,9 @@ static void LYPApplyFlagDefaults(void) {
 
 static void LYPInstall(void) {
     if (!LYPEnabled()) return;
+    LYPloadSilentUnsendState();
     LYPInstallBoolForKeyHook();
+    LYPInstallIntegerForKeyHook();
     LYPApplyFlagDefaults();
     // Getter scan off the launch path; rescan a few times because
     // feature modules register their classes lazily.
